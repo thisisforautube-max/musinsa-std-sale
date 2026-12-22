@@ -1,0 +1,27 @@
+{
+  "name": "무신사 스탠다드 40%↑",
+  "short_name": "무탠다드 40%↑",
+  "description": "무신사 스탠다드 남성 아울렛·특가 40% 이상 상품(상의·아우터 L, 하의 32 재고)을 매일 11:10·19:00에 자동 갱신해 보여주는 앱",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f3f4f6",
+  "theme_color": "#111827",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

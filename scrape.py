@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+"""무신사 스탠다드 남성 아울렛·특가 40%↑ PWA용 data.json 생성 스크립트.
+
+동작
+----
+1. 무신사 스탠다드 브랜드 세일관(isSale) · 아울렛관(category=107)을 할인율순으로 끝까지 순회해
+   상의·아우터·바지 중 할인율 40% 이상, 남성·공용(여성 제외) 후보를 모은다.
+2. 후보 상품마다 옵션·재고 API로 타깃 사이즈 실재고를 확인한다.
+   - 상의·아우터: L(100)
+   - 바지: 32 (숫자 사이즈가 없는 S/M/L 체계 바지는 M·L)
+3. 타깃 사이즈 재고가 있는 상품(색상)만 남겨 (모델명, 정가, 판매가) 기준으로 색상을 통합한
+   카드(행)를 만들고, 전일 최종 스냅샷(prev_day_snapshot.json)과 비교해
+   *특이사항(신규 40%↑ 진입 / 추가 가격 인하 / 품절·내려감)을 계산한다.
+4. data.json 저장.
+   - 11:10 KST 실행: data.json만 갱신 (prev_day_snapshot.json은 그대로 = 전일 최종)
+   - 19:00 KST 최종 실행(--finalize-day): data.json 갱신 + prev_day_snapshot.json을
+     이번 수집본(19:00)으로 갱신 (다음 날 비교 기준)
+
+사용
+----
+    python3 scrape.py                # 11:10 KST 용 (비최종)
+    python3 scrape.py --finalize-day # 19:00 KST 용 (전일 최종 스냅샷 갱신)
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+import sys
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+from curl_cffi import requests as cr
+from PIL import Image
+
+# ---------------------------------------------------------------------------
+# 상수
+# ---------------------------------------------------------------------------
+KST = ZoneInfo("Asia/Seoul")
+SITE = "https://www.musinsa.com"
+PRODUCT_URL = "https://www.musinsa.com/products/{gid}"
+
+SALE_URL = (
+    "https://api.musinsa.com/api2/dp/v2/plp/goods?brand=musinsastandard&isSale=true&gf=M"
+    "&sortCode=DISCOUNT_RATE&size=60&page=1&caller=FLAGSHIP&countryCode=KR&localeCode=ko-KR"
+)
+OUTLET_URL = (
+    "https://api.musinsa.com/api2/dp/v2/plp/goods?category=107&brand=musinsastandard&gf=A"
+    "&sortCode=DISCOUNT_RATE&size=60&page=1&caller=CATEGORY&countryCode=KR&localeCode=ko-KR"
+)
+OPTIONS_URL = "https://goods-detail.musinsa.com/api2/goods/{gid}/options"
+INVENTORY_URL = "https://goods-detail.musinsa.com/api2/goods/{gid}/options/v2/prioritized-inventories"
+API_HEADERS = {
+    "Accept": "application/json",
+    "Referer": SITE + "/",
+    "Origin": SITE,
+}
+
+MAX_PAGES = 80
+THUMB_SIZE = 160
+THUMB_QUALITY = 76
+STOCK_WORKERS = 3
+THUMB_WORKERS = 4
+WEEKDAY_KR = "월화수목금토일"
+CATS = ["아우터", "니트", "상의", "하의"]
+
+_l = threading.local()
+
+
+def sess() -> cr.Session:
+    s = getattr(_l, "s", None)
+    if s is None:
+        s = cr.Session(impersonate="chrome110")
+        _l.s = s
+    return s
+
+
+# ---------------------------------------------------------------------------
+# 공통 유틸
+# ---------------------------------------------------------------------------
+def clean(s: Any) -> str:
+    if s is None:
+        return ""
+    return re.sub(r"\s+", " ", str(s)).strip()
+
+
+def norm(s: Any) -> str:
+    return re.sub(r"\s+", "", str(s)).upper()
+
+
+def split_name(name: str) -> Tuple[str, Optional[str]]:
+    """'오버사이즈 셔츠 [블랙]' → ('오버사이즈 셔츠', '블랙'). 앞쪽 [..] 태그는 이름의 일부로 남긴다."""
+    name = clean(name)
+    m = re.search(r"\s*\[([^\[\]]+)\]\s*$", name)
+    if m:
+        return name[: m.start()].strip(), m.group(1).strip()
+    return name, None
+
+
+def category_bucket(cat1: str, cat2: str) -> str:
+    """화면 필터용 카테고리: 아우터 / 니트 / 상의 / 하의."""
+    c2 = cat2 or ""
+    if cat1 == "아우터":
+        return "아우터"
+    if cat1 == "상의":
+        if any(k in c2 for k in ("니트", "스웨터", "카디건")):
+            return "니트"
+        return "상의"
+    if cat1 == "바지":
+        return "하의"
+    return cat1 or "기타"
+
+
+def to_int(v: Any) -> int:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# 무신사 목록 수집
+# ---------------------------------------------------------------------------
+def fetch_json(url: str, retries: int = 4, timeout: int = 20) -> Dict[str, Any]:
+    last = ""
+    for attempt in range(retries):
+        try:
+            r = sess().get(url, headers=API_HEADERS, timeout=timeout)
+            if r.status_code == 429:
+                last = "HTTP 429"
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            if r.status_code != 200:
+                last = f"HTTP {r.status_code}"
+                time.sleep(1.0 + attempt)
+                continue
+            data = r.json()
+            if not isinstance(data, dict) or (data.get("meta") or {}).get("result") != "SUCCESS":
+                last = "unexpected response"
+                time.sleep(1.0 + attempt)
+                continue
+            return data.get("data") or {}
+        except Exception as e:  # noqa: BLE001
+            last = repr(e)[:140]
+            time.sleep(1.0 + attempt)
+    raise RuntimeError(f"fetch failed: {url} ({last})")
+
+
+def collect_candidates() -> Dict[str, Dict[str, Any]]:
+    """세일관 + 아울렛관을 할인율순으로 순회해 40%↑ 남성·공용 상의/아우터/바지 후보를 모은다."""
+    items: Dict[str, Dict[str, Any]] = {}
+    for kind, start_url in (("sale", SALE_URL), ("outlet", OUTLET_URL)):
+        url = start_url
+        for page in range(1, MAX_PAGES + 1):
+            if not url:
+                break
+            data = fetch_json(url)
+            lst = data.get("list") or []
+            if not lst:
+                break
+            min_rate = 1000
+            for it in lst:
+                sr = it.get("saleRate")
+                if isinstance(sr, (int, float)):
+                    min_rate = min(min_rate, sr)
+                else:
+                    continue
+                if sr < 40 or it.get("isSoldOut"):
+                    continue
+                cat1 = it.get("displayCategoryDepth1Name", "")
+                if cat1 not in ("상의", "아우터", "바지"):
+                    continue
+                if it.get("displayGenderCode") == "F":
+                    continue
+                gno = str(it["goodsNo"])
+                prev = items.get(gno)
+                rec = {
+                    "goodsNo": int(it["goodsNo"]),
+                    "goodsName": clean(it.get("goodsName", "")),
+                    "normalPrice": to_int(it.get("normalPrice")),
+                    "price": to_int(it.get("price")),
+                    "saleRate": int(round(sr)),
+                    "cat1": cat1,
+                    "cat2": clean(it.get("displayCategoryDepth2Name", "")),
+                    "isOutlet": bool((prev or {}).get("isOutlet")) or (kind == "outlet"),
+                    "thumbnail": it.get("thumbnail", "") or "",
+                    "reviewCount": to_int(it.get("reviewCount")),
+                    "reviewScore": to_int(it.get("reviewScore")),
+                }
+                if prev is None or rec["saleRate"] > prev["saleRate"] or rec["price"] < prev["price"]:
+                    items[gno] = rec
+                else:
+                    prev["isOutlet"] = prev["isOutlet"] or (kind == "outlet")
+            pag = data.get("pagination") or {}
+            print(f"  [{kind}] page {page}: {len(lst)}개 (40%↑ 후보 누적 {len(items)})", flush=True)
+            if min_rate < 40 or not pag.get("hasNext"):
+                break
+            url = pag.get("nextPageUrl")
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 사이즈 판정
+# ---------------------------------------------------------------------------
+NUM_TOPS = re.compile(r"(^|[^0-9])100([^0-9]|$)")
+L_TOKENS = {"L", "L(100)", "100(L)", "라지"}
+
+
+def is_target_top(name: Any) -> bool:
+    n = norm(name)
+    if n in L_TOKENS or n in ("L", "100"):
+        return True
+    if NUM_TOPS.search(n) and not re.search(r"XL|2XL|3XL|4XL", n):
+        return True
+    return False
+
+
+def is_size_32(name: Any) -> bool:
+    n = norm(name)
+    return n == "32" or bool(re.match(r"^32[\(\-_/]", n))
+
+
+# ---------------------------------------------------------------------------
+# 옵션·재고 확인
+# ---------------------------------------------------------------------------
+def check_one(item: Dict[str, Any]) -> Dict[str, Any]:
+    gid = item["goodsNo"]
+    cat1 = item.get("cat1")
+    res: Dict[str, Any] = {
+        "goodsNo": gid, "cat": cat1, "held": [], "eligible": False,
+        "allSizes": [], "soon": False,
+    }
+    s = sess()
+
+    # 1) 옵션 (사이즈 값 목록)
+    d: Optional[Dict[str, Any]] = None
+    last = ""
+    for attempt in range(3):
+        try:
+            r = s.get(OPTIONS_URL.format(gid=gid), headers=API_HEADERS, timeout=25)
+            if r.status_code == 429:
+                last = "options HTTP 429"
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            if r.status_code != 200:
+                last = f"options HTTP {r.status_code}"
+                time.sleep(1.0 + attempt)
+                continue
+            d = (r.json() or {}).get("data") or {}
+            break
+        except Exception as e:  # noqa: BLE001
+            last = repr(e)[:140]
+            time.sleep(1.0 + attempt)
+    if d is None:
+        res["error"] = last or "options failed"
+        return res
+
+    basics = d.get("basic") or []
+    option_items = d.get("optionItems") or []
+    size_basic = None
+    for b in basics:
+        if any(k in str(b.get("name", "")) for k in ("사이즈", "길이", "기장", "타입", "핏")):
+            size_basic = b
+            break
+    if size_basic is None and basics:
+        size_basic = basics[0]
+    size_vals = (size_basic or {}).get("optionValues") or []
+    names = [v.get("name", "") for v in size_vals]
+    res["allSizes"] = names
+
+    targets: List[Tuple[str, Any]] = []  # (표시 라벨, optionValueNo)
+    if cat1 == "바지":
+        numeric = [n for n in names if re.match(r"^\d+", norm(n))]
+        if numeric:
+            for v in size_vals:
+                if is_size_32(v.get("name", "")):
+                    targets.append(("32", v.get("no")))
+        else:
+            for v in size_vals:
+                nn = norm(v.get("name", ""))
+                if nn in ("M", "L"):
+                    targets.append((nn, v.get("no")))
+    else:
+        for v in size_vals:
+            if is_target_top(v.get("name", "")):
+                lab = "100" if "100" in norm(v.get("name", "")) else "L"
+                targets.append((lab, v.get("no")))
+
+    if not targets:
+        return res
+
+    # 2) 타깃 사이즈 옵션값들에 대한 재고만 조회
+    inv_rows = None
+    payload = {"optionValueNos": [no for _, no in targets]}
+    hdrs = dict(API_HEADERS)
+    hdrs["Referer"] = PRODUCT_URL.format(gid=gid)
+    for attempt in range(3):
+        try:
+            r2 = s.post(INVENTORY_URL.format(gid=gid), json=payload, headers=hdrs, timeout=25)
+            if r2.status_code == 429:
+                last = "inventory HTTP 429"
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            if r2.status_code != 200:
+                last = f"inventory HTTP {r2.status_code}"
+                time.sleep(1.0 + attempt)
+                continue
+            inv_rows = ((r2.json() or {}).get("data")) or []
+            break
+        except Exception as e:  # noqa: BLE001
+            last = repr(e)[:140]
+            time.sleep(1.0 + attempt)
+    if inv_rows is None:
+        res["error"] = last or "inventory failed"
+        return res
+
+    # 물류센터별 행을 variant 단위로 합친다(하나라도 재고 있으면 재고 있음).
+    by_variant: Dict[Any, Dict[str, bool]] = {}
+    for row in inv_rows:
+        vid = row.get("productVariantId")
+        if vid is None:
+            continue
+        cur = by_variant.setdefault(vid, {"in": False, "soon": False})
+        if not row.get("outOfStock"):
+            cur["in"] = True
+            if row.get("isSoonOutOfStock"):
+                cur["soon"] = True
+
+    held: List[str] = []
+    soon_labels: List[str] = []
+    for label, vno in targets:
+        vids = []
+        for oi in option_items:
+            if vno in (oi.get("optionValueNos") or []) or any(
+                v.get("no") == vno for v in (oi.get("optionValues") or [])
+            ):
+                vids.append(oi.get("no"))
+        states = [by_variant[v] for v in vids if by_variant.get(v)]
+        if any(st["in"] for st in states):
+            if label not in held:
+                held.append(label)
+            if any(st["soon"] for st in states if st["in"]):
+                soon_labels.append(label)
+
+    if cat1 == "바지" and all(t[0] in ("M", "L") for t in targets):
+        held.sort(key=lambda x: {"M": 0, "L": 1}.get(x, 9))
+
+    res["held"] = held
+    res["eligible"] = bool(held)
+    res["soon"] = bool(soon_labels)
+    return res
+
+
+def check_stock_many(
+    candidates: Dict[str, Dict[str, Any]],
+    workers: int = STOCK_WORKERS,
+    delay: float = 0.0,
+) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    results: Dict[str, Dict[str, Any]] = {}
+    todo = list(candidates.values())
+    total = len(todo)
+    done = 0
+    errs = 0
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(check_one, it): it for it in todo}
+        for fut in as_completed(futs):
+            it = futs[fut]
+            gid = str(it["goodsNo"])
+            try:
+                rec = fut.result()
+            except Exception as e:  # noqa: BLE001
+                rec = {"goodsNo": it["goodsNo"], "error": repr(e)[:160], "held": [], "eligible": False}
+            results[gid] = rec
+            if rec.get("error"):
+                errs += 1
+            done += 1
+            if done % 100 == 0 or done == total:
+                el = time.time() - t0
+                print(
+                    f"  재고 {done}/{total} · 오류 {errs} · {el:.0f}s 경과",
+                    flush=True,
+                )
+            if delay:
+                time.sleep(delay)
+    return results, [g for g, r in results.items() if r.get("error")]
+
+
+# ---------------------------------------------------------------------------
+# 썸네일
+# ---------------------------------------------------------------------------
+def make_thumb(raw: bytes) -> Optional[bytes]:
+    try:
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        w, h = im.size
+        s = min(w, h)
+        left = (w - s) // 2
+        top = (h - s) // 2
+        im = im.crop((left, top, left + s, top + s)).resize((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=THUMB_QUALITY, optimize=True)
+        return buf.getvalue()
+    except Exception as e:  # noqa: BLE001
+        print(f"  [thumb build fail] {e}", file=sys.stderr, flush=True)
+        return None
+
+
+def fetch_image(url: str, retries: int = 3, timeout: int = 25) -> Optional[bytes]:
+    hdrs = {"Referer": SITE + "/", "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"}
+    for attempt in range(retries):
+        try:
+            r = sess().get(url, headers=hdrs, timeout=timeout)
+            if r.status_code == 200 and len(r.content) > 300:
+                return r.content
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.8 + attempt)
+    return None
+
+
+def ensure_thumbs(
+    entries: List[Tuple[int, str]], out_dir: Path, label: str = "썸네일"
+) -> None:
+    """entries: [(goodsNo, thumbnail_url)] → thumbs/{goodsNo}.jpg (160×160 JPEG)가 없는 것만 받는다."""
+    thumb_dir = out_dir / "thumbs"
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    need = []
+    seen = set()
+    for gid, url in entries:
+        if not url or gid in seen:
+            continue
+        seen.add(gid)
+        dst = thumb_dir / f"{gid}.jpg"
+        if dst.exists() and dst.stat().st_size > 400:
+            continue
+        need.append((gid, url))
+    if not need:
+        print(f"  {label}: 새로 받을 것 없음", flush=True)
+        return
+    print(f"  {label}: {len(need)}개 내려받는 중…", flush=True)
+
+    def work(entry: Tuple[int, str]) -> bool:
+        gid, url = entry
+        raw = fetch_image(url)
+        if raw is None:
+            return False
+        th = make_thumb(raw)
+        if th is None:
+            return False
+        try:
+            (thumb_dir / f"{gid}.jpg").write_bytes(th)
+            return True
+        except OSError:
+            return False
+
+    ok = 0
+    with ThreadPoolExecutor(max_workers=THUMB_WORKERS) as ex:
+        for fut in as_completed([ex.submit(work, e) for e in need]):
+            try:
+                ok += 1 if fut.result() else 0
+            except Exception:  # noqa: BLE001
+                pass
+    print(f"  {label}: {ok}/{len(need)}개 저장", flush=True)
+
+
+def prune_thumbs(out_dir: Path, keep_ids: set) -> None:
+    thumb_dir = out_dir / "thumbs"
+    if not thumb_dir.is_dir():
+        return
+    removed = 0
+    for f in thumb_dir.iterdir():
+        if f.suffix.lower() == ".jpg" and f.stem.isdigit() and f.stem not in keep_ids:
+            try:
+                f.unlink()
+                removed += 1
+            except OSError:
+                pass
+    if removed:
+        print(f"  썸네일 정리: {removed}개 삭제", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# data.json 페이로드
+# ---------------------------------------------------------------------------
+def prev_label_from_snapshot(snapshot: Optional[Dict[str, Any]]) -> str:
+    if not snapshot:
+        return "전일 최종(기준 없음)"
+    s = str(snapshot.get("captured_at") or "")
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})", s)
+    if not m:
+        return "전일 최종"
+    return f"전일 최종({m.group(2)}/{m.group(3)} {int(m.group(4)):02d}:{m.group(5)})"
+
+
+def build_rows(eligible_goods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """재고 있는 상품(색상) → (모델명, 정가, 판매가) 기준 색상 통합 카드(행) 목록."""
+    groups: Dict[Tuple[str, int, int], List[Dict[str, Any]]] = defaultdict(list)
+    for g in eligible_goods:
+        base, _color = split_name(g["goodsName"])
+        groups[(base, int(g["normalPrice"]), int(g["price"]))].append(g)
+
+    rows: List[Dict[str, Any]] = []
+    for (base, normal, price), gs in groups.items():
+        gs.sort(key=lambda x: int(x["goodsNo"]))
+        g0 = gs[0]
+        colors = []
+        for g in gs:
+            _b, color = split_name(g["goodsName"])
+            colors.append({
+                "goodsNo": int(g["goodsNo"]),
+                "color": color or "단일 색상",
+                "held": list(g.get("held") or []),
+                "soon": bool(g.get("soon")),
+                "url": PRODUCT_URL.format(gid=g["goodsNo"]),
+                "thumbnail": g.get("thumbnail", ""),
+            })
+        rev = sum(int(g.get("reviewCount") or 0) for g in gs)
+        if rev:
+            num = sum(int(g.get("reviewCount") or 0) * int(g.get("reviewScore") or 0) for g in gs if int(g.get("reviewCount") or 0) > 0)
+            den = sum(int(g.get("reviewCount") or 0) for g in gs if int(g.get("reviewCount") or 0) > 0)
+            score = round(num / den / 20.0, 1) if den else 0.0
+        else:
+            score = 0.0
+        outlets = [bool(g.get("isOutlet")) for g in gs]
+        otype = "outlet" if all(outlets) else ("sale" if not any(outlets) else "mixed")
+        rows.append({
+            "id": f"{base}|{normal}|{price}",
+            "base": base,
+            "cat1": g0.get("cat1", ""),
+            "cat2": g0.get("cat2", ""),
+            "cat": category_bucket(g0.get("cat1", ""), g0.get("cat2", "")),
+            "normalPrice": normal,
+            "price": price,
+            "saleRate": int(g0.get("saleRate") or 0),
+            "saving": normal - price,
+            "otype": otype,
+            "reviewCount": rev,
+            "reviewScore": score,
+            "rep": int(g0["goodsNo"]),
+            "thumb": f"thumbs/{int(g0['goodsNo'])}.jpg",
+            "ext": g0.get("thumbnail", ""),
+            "colors": colors,
+        })
+    return rows
+
+
+def order_rows_by_model(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """같은 모델의 행을 붙여서, 모델 최고 할인율 순으로 정렬(기본 정렬)."""
+    models: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        models[r["base"]].append(r)
+    ordered: List[Dict[str, Any]] = []
+    model_meta = []
+    for base, rl in models.items():
+        rl.sort(key=lambda r: (-r["saleRate"], r["price"]))
+        top_rate = max(r["saleRate"] for r in rl)
+        top_rev = max(r["reviewCount"] for r in rl)
+        for r in rl:
+            r["modelMulti"] = len(rl) > 1
+        model_meta.append((base, rl, top_rate, top_rev))
+    model_meta.sort(key=lambda m: (-m[2], -m[3], m[0]))
+    for _base, rl, _tr, _tv in model_meta:
+        ordered.extend(rl)
+    return ordered
+
+
+def compute_specials(
+    rows: List[Dict[str, Any]],
+    prev_goods: Dict[str, Dict[str, Any]],
+    candidates: Dict[str, Dict[str, Any]],
+    error_ids: set,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """전일 최종 스냅샷과 비교해 신규 / 가격 인하 / 내려감을 계산한다."""
+    new_rows: List[Dict[str, Any]] = []
+    drop_rows: List[Dict[str, Any]] = []
+    gone_rows: List[Dict[str, Any]] = []
+
+    if not prev_goods:
+        return new_rows, drop_rows, gone_rows
+
+    prev_row_keys = set()
+    for pg in prev_goods.values():
+        prev_row_keys.add(f"{pg.get('base', '')}|{int(pg.get('normalPrice') or 0)}|{int(pg.get('price') or 0)}")
+
+    cur_ids = set()
+    for r in rows:
+        gids = [str(c["goodsNo"]) for c in r["colors"]]
+        cur_ids.update(gids)
+
+        old_prices = []
+        for c in r["colors"]:
+            pg = prev_goods.get(str(c["goodsNo"]))
+            if pg:
+                oldp = int(pg.get("price") or 0)
+                if oldp > r["price"]:
+                    old_prices.append((oldp, int(pg.get("saleRate") or 0)))
+
+        if old_prices:
+            oldp, oldrate = max(old_prices, key=lambda x: x[0] - r["price"])
+            r["drop"] = oldp - r["price"]
+            r["oldPrice"] = oldp
+            r["oldSaleRate"] = oldrate
+            r["isNew"] = False
+            drop_rows.append(r)
+        elif r["id"] not in prev_row_keys:
+            r["drop"] = 0
+            r["isNew"] = True
+            new_rows.append(r)
+        else:
+            r["drop"] = 0
+            r["isNew"] = False
+
+    for gid, pg in prev_goods.items():
+        if gid in cur_ids or gid in error_ids:
+            continue
+        in_plp = gid in candidates
+        reason = "보유 사이즈 품절" if in_plp else "품절·세일 종료"
+        gone_rows.append({
+            "goodsNo": int(pg.get("goodsNo") or gid),
+            "base": pg.get("base", ""),
+            "color": pg.get("color", ""),
+            "cat": category_bucket(pg.get("cat1", ""), pg.get("cat2", "")),
+            "normalPrice": int(pg.get("normalPrice") or 0),
+            "price": int(pg.get("price") or 0),
+            "saleRate": int(pg.get("saleRate") or 0),
+            "thumb": "",
+            "thumbnail": pg.get("thumbnail", ""),
+            "reason": reason,
+        })
+
+    new_rows.sort(key=lambda r: (-r["saleRate"], r["price"], r["base"]))
+    drop_rows.sort(key=lambda r: (-r["drop"], -r["saleRate"], r["price"], r["base"]))
+    gone_rows.sort(key=lambda g: (-g["saleRate"], g["price"], g["base"], g["color"]))
+    return new_rows, drop_rows, gone_rows
+
+
+def make_snapshot(rows: List[Dict[str, Any]], now: datetime) -> Dict[str, Any]:
+    now = now.astimezone(KST)
+    stamp = f"{now:%Y-%m-%d %H:%M}"
+    goods: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        for c in r["colors"]:
+            goods[str(c["goodsNo"])] = {
+                "goodsNo": int(c["goodsNo"]),
+                "base": r["base"],
+                "color": c["color"],
+                "cat1": r["cat1"],
+                "cat2": r["cat2"],
+                "normalPrice": r["normalPrice"],
+                "price": r["price"],
+                "saleRate": r["saleRate"],
+                "held": c["held"],
+                "thumb": f"thumbs/{int(c['goodsNo'])}.jpg",
+                "thumbnail": c.get("thumbnail", ""),
+            }
+    return {
+        "captured_at": f"{stamp} (Asia/Seoul)",
+        "confirmed_at": f"{stamp} 실행 시 최종 스냅샷으로 확정",
+        "source": f"scrape.py 자동 수집 ({stamp}, 재고 보유 {len(goods)}개 색상)",
+        "note": "다음 11:10·19:00 실행은 이 스냅샷을 전일 최종 기준으로 사용한다. 19:00 최종 실행(--finalize-day)에서만 갱신된다.",
+        "count": len(goods),
+        "goods": goods,
+    }
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="무신사 스탠다드 40%↑ PWA용 data.json 생성")
+    ap.add_argument("--finalize-day", action="store_true",
+                    help="19:00 KST 최종 실행용: prev_day_snapshot.json을 이번 수집본으로 갱신")
+    ap.add_argument("--out-dir", default=str(Path(__file__).resolve().parent),
+                    help="출력 폴더 (기본: scrape.py가 있는 폴더)")
+    ap.add_argument("--workers", type=int, default=STOCK_WORKERS,
+                    help=f"재고 확인 동시 요청 수 (기본 {STOCK_WORKERS})")
+    ap.add_argument("--delay", type=float, default=0.0,
+                    help="재고 확인 요청 사이 대기(초), 과다 요청 방어용")
+    ap.add_argument("--harvest-in", default=None,
+                    help="(개발용) 이전 수집 원본 JSON을 재사용해 재고 API를 다시 호출하지 않는다")
+    ap.add_argument("--harvest-out", default=None,
+                    help="(개발용) 이번 수집 원본(후보+재고 결과)을 JSON으로 저장한다")
+    args = ap.parse_args(argv)
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    data_path = out_dir / "data.json"
+    prev_path = out_dir / "prev_day_snapshot.json"
+
+    now = datetime.now(KST)
+    print(f"[{now:%Y-%m-%d %H:%M:%S} KST] 무신사 스탠다드 40%↑ 수집 시작", flush=True)
+
+    prev_snapshot: Optional[Dict[str, Any]] = None
+    if prev_path.exists():
+        try:
+            prev_snapshot = json.loads(prev_path.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print(f"prev_day_snapshot.json 읽기 실패: {e}", file=sys.stderr, flush=True)
+    prev_goods = (prev_snapshot or {}).get("goods") or {}
+
+    old_data: Optional[Dict[str, Any]] = None
+    if data_path.exists():
+        try:
+            old_data = json.loads(data_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            old_data = None
+    old_goods: Dict[str, Dict[str, Any]] = {}
+    if old_data:
+        for r in old_data.get("products") or []:
+            for c in r.get("colors") or []:
+                old_goods[str(c.get("goodsNo"))] = {"held": c.get("held") or [], "soon": c.get("soon")}
+
+    # 1) 후보 수집 (또는 개발용 원본 재사용)
+    harvest: Optional[Dict[str, Any]] = None
+    if args.harvest_in:
+        harvest = json.loads(Path(args.harvest_in).read_text(encoding="utf-8"))
+        candidates = {str(k): v for k, v in harvest["candidates"].items()}
+        results = {str(k): v for k, v in harvest["results"].items()}
+        print(f"원본 재사용: 후보 {len(candidates)}개 · 재고 결과 {len(results)}개", flush=True)
+    else:
+        try:
+            candidates = collect_candidates()
+        except Exception as e:  # noqa: BLE001
+            print(f"목록 수집 실패: {e}", file=sys.stderr, flush=True)
+            return 1
+        print(f"40%↑ 후보: {len(candidates)}개", flush=True)
+        if len(candidates) < 50:
+            print("후보가 너무 적어 중단합니다.", file=sys.stderr, flush=True)
+            return 1
+
+        prev_count = len(prev_goods)
+        if prev_count >= 100 and len(candidates) < prev_count * 0.4:
+            print(
+                f"후보 수가 비정상적으로 적어 중단합니다 ({len(candidates)}개 / 전일 {prev_count}개).",
+                file=sys.stderr, flush=True,
+            )
+            return 1
+
+        # 2) 타깃 사이즈 재고 확인
+        results, error_ids = check_stock_many(candidates, workers=args.workers, delay=args.delay)
+        # 실패한 상품은 직전 data.json의 재고 정보로 보완(품절로 오인하지 않게)
+        fallback = 0
+        for gid in error_ids:
+            og = old_goods.get(gid)
+            if og and og.get("held"):
+                results[gid]["held"] = og["held"]
+                results[gid]["eligible"] = True
+                results[gid]["soon"] = bool(og.get("soon"))
+                results[gid]["fallback"] = True
+                fallback += 1
+        print(
+            f"재고 확인 완료: 오류 {len(error_ids)}개(직전 데이터 보완 {fallback}개) · "
+            f"타깃 사이즈 재고 있음 {sum(1 for r in results.values() if r.get('eligible'))}개",
+            flush=True,
+        )
+
+        if args.harvest_out:
+            Path(args.harvest_out).write_text(
+                json.dumps({"captured_at": now.isoformat(), "candidates": candidates, "results": results},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+            print(f"수집 원본 저장: {args.harvest_out}", flush=True)
+
+    error_ids = {g for g, r in results.items() if r.get("error") and not r.get("fallback")}
+
+    eligible_goods: List[Dict[str, Any]] = []
+    for gid, it in candidates.items():
+        rec = results.get(gid) or {}
+        if not rec.get("eligible") or not rec.get("held"):
+            continue
+        g = dict(it)
+        g["held"] = rec["held"]
+        g["soon"] = bool(rec.get("soon"))
+        eligible_goods.append(g)
+
+    if len(eligible_goods) < 20:
+        print(f"재고 보유 상품이 너무 적어 중단합니다 ({len(eligible_goods)}개).", file=sys.stderr, flush=True)
+        return 1
+
+    rows = build_rows(eligible_goods)
+    rows = order_rows_by_model(rows)
+
+    new_rows, drop_rows, gone_rows = compute_specials(rows, prev_goods, candidates, error_ids)
+
+    # 3) 썸네일 (재고 있는 색상 전부 + 내려간 상품)
+    entries: List[Tuple[int, str]] = []
+    for r in rows:
+        for c in r["colors"]:
+            entries.append((int(c["goodsNo"]), c.get("thumbnail", "")))
+    ensure_thumbs(entries, out_dir, "썸네일")
+    for g in gone_rows:
+        p = out_dir / "thumbs" / f"{g['goodsNo']}.jpg"
+        if p.exists() and p.stat().st_size > 400:
+            g["thumb"] = f"thumbs/{g['goodsNo']}.jpg"
+    gone_entries = [(g["goodsNo"], g.get("thumbnail", "")) for g in gone_rows if not g.get("thumb")]
+    if gone_entries:
+        ensure_thumbs(gone_entries, out_dir, "내려간 상품 썸네일")
+    for g in gone_rows:
+        if not g.get("thumb"):
+            p = out_dir / "thumbs" / f"{g['goodsNo']}.jpg"
+            if p.exists() and p.stat().st_size > 400:
+                g["thumb"] = f"thumbs/{g['goodsNo']}.jpg"
+
+    # 4) data.json
+    counts = {
+        "rows": len(rows),
+        "models": len({r["base"] for r in rows}),
+        "goods": sum(len(r["colors"]) for r in rows),
+        "ge40": len(rows),
+        "ge50": sum(1 for r in rows if r["saleRate"] >= 50),
+        "ge60": sum(1 for r in rows if r["saleRate"] >= 60),
+        "cats": {c: sum(1 for r in rows if r["cat"] == c) for c in CATS},
+        "new": len(new_rows),
+        "drops": len(drop_rows),
+        "gone": len(gone_rows),
+        "candidates": len(candidates),
+        "stockErrors": len(error_ids),
+        "fallback": sum(1 for r in results.values() if r.get("fallback")),
+    }
+
+    payload = {
+        "schema": 1,
+        "generated_at": f"{now:%Y-%m-%d %H:%M} KST",
+        "generated_at_iso": now.isoformat(timespec="seconds"),
+        "date": f"{now:%Y-%m-%d}",
+        "weekday": WEEKDAY_KR[now.weekday()],
+        "slot": "11:10" if now.hour < 16 else "19:00",
+        "finalized": bool(args.finalize_day),
+        "prev_captured_at": (prev_snapshot or {}).get("captured_at", ""),
+        "prev_label": prev_label_from_snapshot(prev_snapshot),
+        "prev_count": len(prev_goods),
+        "counts": counts,
+        "specials": {"new": new_rows, "drops": drop_rows, "gone": gone_rows},
+        "products": rows,
+    }
+    data_path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    print(
+        "data.json 저장: "
+        f"카드 {counts['rows']}개 (모델 {counts['models']} · 색상 {counts['goods']}) · "
+        f"50%↑ {counts['ge50']} · 60%↑ {counts['ge60']} · "
+        f"카테고리 {counts['cats']} | "
+        f"특이사항 신규 {counts['new']} · 인하 {counts['drops']} · 내려감 {counts['gone']}",
+        flush=True,
+    )
+
+    # 5) 19:00 최종 실행에서만 전일 최종 스냅샷 갱신
+    if args.finalize_day:
+        snap = make_snapshot(rows, now)
+        prev_path.write_text(json.dumps(snap, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"prev_day_snapshot.json 갱신: {snap['captured_at']} ({snap['count']}개 색상)", flush=True)
+    else:
+        print(f"비최종 실행: prev_day_snapshot.json 유지 ({(prev_snapshot or {}).get('captured_at', '없음')})", flush=True)
+
+    # 6) 현재 목록·내려간 상품에 없는 오래된 썸네일 정리
+    if len(rows) >= 30:
+        keep = {str(c["goodsNo"]) for r in rows for c in r["colors"]}
+        keep.update(str(g["goodsNo"]) for g in gone_rows)
+        prune_thumbs(out_dir, keep)
+
+    print("완료.", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
