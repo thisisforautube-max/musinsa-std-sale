@@ -1,0 +1,26 @@
+name: 무신사 스탠다드 40%↑ 자동 갱신
+
+on:
+  schedule:
+    - cron: '10 2 * * *'   # 11:10 KST
+    - cron: '0 10 * * *'   # 19:00 KST (최종: prev_day_snapshot.json 갱신)
+  workflow_dispatch:
+    inputs:
+      finalize_day:
+        description: '전일 최종 스냅샷까지 갱신 (19시 최종 실행과 동일)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: musinsa-pwa-pages
+  cancel-in-progress: false
+
+jobs:
+  update-and-deploy:
+    runs-
