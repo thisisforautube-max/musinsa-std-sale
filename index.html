@@ -350,7 +350,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   <div id="content"></div>
   <p class="footer">
     가격·재고는 수집 시점 기준이며 실제와 다를 수 있습니다 · 데이터 출처 musinsa.com<br>
-    쿠폰가는 공개 쿠폰 규칙으로 계산한 추정가입니다 · 무신사 스탠다드 남성(공용 포함) 상의·아우터 L(100) / 하의 32 재고 확인 · 매일 11:10 · 19:00 자동 갱신
+    🎟️ 쿠폰가는 공식 쿠폰 적용 상품(coupon/390992) 목록에 포함된 상품에만 10% 반영한 값입니다 · 무신사 스탠다드 남성(공용 포함) 상의·아우터 L(100) / 하의 32 재고 확인 · 매일 11:10 · 19:00 자동 갱신
   </p>
 </main>
 
@@ -417,18 +417,10 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   function fmtWon(n) {
     return Number(n || 0).toLocaleString('ko-KR');
   }
-  // 모든 필터·정렬·특이사항 기준: 쿠폰 추정 할인율(effectiveRate)
-  function effRate(r) {
-    var v = (r && r.effectiveRate != null) ? r.effectiveRate : (r ? r.saleRate : 0);
-    return Number(v || 0);
-  }
-  // 표시·가격 정렬 기준: 쿠폰 추정가(couponPrice)
-  function priceOf(r) {
-    var v = (r && r.couponPrice != null) ? r.couponPrice : (r ? r.price : 0);
-    return Number(v || 0);
-  }
   function hasCoupon(r) {
-    return !!(r && r.couponApplied) && priceOf(r) < Number((r && r.price) || 0);
+    var cp = Number((r && r.couponPrice) || 0);
+    var p = Number((r && r.price) || 0);
+    return !!(r && r.couponApplied) && cp > 0 && cp < p;
   }
   function fmtMD(s) {
     var m = /(\d{4})-(\d{2})-(\d{2})/.exec(String(s || ''));
@@ -440,35 +432,38 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     if (!box) return;
     if (!c || !(Number(c.rate) > 0)) { box.hidden = true; return; }
     box.hidden = false;
-    var rate = Number(c.rate);
-    var rateTxt = (Math.round(rate * 10) / 10) + '%';
     var exp = fmtMD(c.expires), chk = fmtMD(c.checked_at);
     var active = c.active !== false;
-    var season = /시즌오프/.test(String(c.name || '')) ? '시즌오프' : String(c.name || '쿠폰');
+    var fetched = c.eligibleFetched !== false;
     var text;
-    if (active) {
-      text = '🎟️ ' + season + ' ' + rateTxt + ' 추정가';
+    if (active && fetched) {
+      text = '🎟️ 쿠폰 대상만 쿠폰가 표기';
       if (exp || chk) {
         var parts = [];
         if (exp) parts.push('~' + exp);
         if (chk) parts.push(chk + ' 확인');
         text += ' (' + parts.join(' · ') + ')';
       }
+    } else if (active) {
+      text = '🎟️ 쿠폰 대상 목록 미확인 · 즉시할인가 기준';
     } else {
       text = '🎟️ ' + String(c.name || '쿠폰') + ' 기간 종료' + (exp ? ' (~' + exp + ')' : '') + ' · 즉시할인가 기준';
     }
     el.couponBadge.textContent = text;
-    el.couponBadge.classList.toggle('coupon-off', !active);
+    el.couponBadge.classList.toggle('coupon-off', !(active && fetched));
     el.couponBadge.title = (c.note || '') + (c.checked_at ? ' · ' + c.checked_at + ' 확인' : '');
     var lines = [];
     if (c.note) lines.push(c.note);
+    lines.push('쿠폰: ' + String(c.name || '') + (c.couponNo ? ' · coupon/' + c.couponNo : ''));
     var cond = [];
     if (c.min_price) cond.push('단품 ' + fmtWon(c.min_price) + '원 이상');
     if (c.max_discount) cond.push('최대 ' + fmtWon(c.max_discount) + '원 할인');
     var noteHasCond = /이상/.test(String(c.note || '')) && /할인/.test(String(c.note || ''));
     if (cond.length && !noteHasCond) lines.push(cond.join(' · '));
     if (c.expires) lines.push('유효기간 ~' + c.expires + (c.checked_at ? ' (' + c.checked_at + ' 확인)' : ''));
-    if (!active) lines.push('유효기간이 지나 지금은 즉시할인가로 계산합니다.');
+    if (c.eligibleFetched && c.eligibleCount) lines.push('공식 적용 상품 ' + fmtWon(c.eligibleCount) + '개 조회');
+    if (active && !fetched) lines.push('쿠폰 적용 상품 목록을 확인하지 못해 쿠폰가를 표시하지 않습니다.');
+    if (!active) lines.push('유효기간이 지나 지금은 즉시할인가로 표시합니다.');
     el.couponNote.textContent = lines.join(' · ');
     el.couponNote.classList.remove('open');
     el.couponBadge.setAttribute('aria-expanded', 'false');
@@ -580,7 +575,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   // --------------------------------------------------------------- filtering
   function matchRow(r) {
     if (state.cat && r.cat !== state.cat) return false;
-    if (!matchTier(effRate(r), state.tier)) return false;
+    if (!matchTier(r.saleRate, state.tier)) return false;
     if (state.q) {
       var hay = normQ(r.base + ' ' + (r.colors || []).map(function (c) { return c.color; }).join(' '));
       if (hay.indexOf(state.q) < 0) return false;
@@ -596,19 +591,19 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var arr = Object.keys(byModel).map(function (b) { return { base: b, rows: byModel[b] }; });
     arr.forEach(function (m) {
       if (state.sort === 'disc') {
-        m.rows.sort(function (a, b) { return (effRate(b) - effRate(a)) || (priceOf(a) - priceOf(b)); });
+        m.rows.sort(function (a, b) { return (b.saleRate - a.saleRate) || (a.price - b.price); });
       } else if (state.sort === 'disc_asc') {
-        m.rows.sort(function (a, b) { return (effRate(a) - effRate(b)) || (priceOf(a) - priceOf(b)); });
+        m.rows.sort(function (a, b) { return (a.saleRate - b.saleRate) || (a.price - b.price); });
       } else if (state.sort === 'price_asc') {
-        m.rows.sort(function (a, b) { return (priceOf(a) - priceOf(b)) || (effRate(b) - effRate(a)); });
+        m.rows.sort(function (a, b) { return (a.price - b.price) || (b.saleRate - a.saleRate); });
       } else {
-        m.rows.sort(function (a, b) { return (priceOf(b) - priceOf(a)) || (effRate(b) - effRate(a)); });
+        m.rows.sort(function (a, b) { return (b.price - a.price) || (b.saleRate - a.saleRate); });
       }
-      m.top = Math.max.apply(null, m.rows.map(function (r) { return effRate(r); }));
-      m.low = Math.min.apply(null, m.rows.map(function (r) { return effRate(r); }));
+      m.top = Math.max.apply(null, m.rows.map(function (r) { return r.saleRate; }));
+      m.low = Math.min.apply(null, m.rows.map(function (r) { return r.saleRate; }));
       m.rev = Math.max.apply(null, m.rows.map(function (r) { return r.reviewCount || 0; }));
-      m.minp = Math.min.apply(null, m.rows.map(function (r) { return priceOf(r); }));
-      m.maxp = Math.max.apply(null, m.rows.map(function (r) { return priceOf(r); }));
+      m.minp = Math.min.apply(null, m.rows.map(function (r) { return r.price; }));
+      m.maxp = Math.max.apply(null, m.rows.map(function (r) { return r.price; }));
     });
     function byBase(a, b) { return a.base.localeCompare(b.base, 'ko'); }
     if (state.sort === 'disc') {
@@ -636,11 +631,10 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   }
 
   function cardHTML(r, special) {
-    var disc = effRate(r);
-    var cprice = priceOf(r);
+    var disc = Number(r.saleRate || 0);
     var couponOn = hasCoupon(r);
-    var immPrice = Number(r.price || 0);
-    var immRate = Number(r.saleRate || 0);
+    var cprice = Number(r.couponPrice || 0);
+    var eff = Number(r.effectiveRate != null ? r.effectiveRate : r.saleRate || 0);
     var tags = '';
     if (special === 'new' || (!special && r.isNew)) tags += '<span class="tag tag-new">신규</span>';
     if (special === 'drop' || (!special && r.drop > 0)) tags += '<span class="tag tag-drop">↓ ' + fmtWon(r.drop) + '원</span>';
@@ -650,7 +644,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var soon = (r.colors || []).some(function (c) { return c.soon; });
     if (soon) tags += '<span class="tag tag-soon">품절 임박</span>';
 
-    var orig = (r.normalPrice && r.normalPrice > cprice)
+    var orig = (r.normalPrice && r.normalPrice > r.price)
       ? '<s class="orig">' + fmtWon(r.normalPrice) + '원</s>' : '';
     var href = 'https://www.musinsa.com/products/' + encodeURIComponent(r.rep);
 
@@ -674,20 +668,18 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var change = '';
     if (special === 'new') {
       change = '<div class="change change-new">전일 최종 목록에 없던 신규 상품 · 정가 ' +
-        fmtWon(r.normalPrice) + '원 → ' + (couponOn ? '쿠폰가 ' : '') + fmtWon(cprice) + '원 (' + disc + '%' +
-        (couponOn ? ' 추정' : '') + ' 할인' +
-        (couponOn ? ' · 즉시 ' + fmtWon(immPrice) + '원 ' + immRate + '%' : '') + ')</div>';
+        fmtWon(r.normalPrice) + '원 → ' + fmtWon(r.price) + '원 (' + disc + '% 할인)</div>';
     } else if (special === 'drop') {
       var dd = Math.round((disc - Number(r.oldSaleRate || 0)) * 10) / 10;
       var ddTxt = (dd > 0 ? '+' : '') + (Math.round(dd * 10) / 10) + '%p';
       change = '<div class="change change-drop">' + esc((state.data && state.data.prev_label) || '전일 최종') + ' ' +
-        fmtWon(r.oldPrice) + '원 (' + fmtWon(r.oldSaleRate) + '%) → 현재 ' + fmtWon(cprice) + '원 (' + disc + '%) · ' +
+        fmtWon(r.oldPrice) + '원 (' + fmtWon(r.oldSaleRate) + '%) → 현재 ' + fmtWon(r.price) + '원 (' + disc + '%) · ' +
         '<b>인하 -' + fmtWon(r.drop) + '원</b> · 할인율 ' + fmtWon(r.oldSaleRate) + '%→' + disc + '% (' + ddTxt + ')</div>';
     }
 
     var priceSub = couponOn
-      ? '<div class="price-sub" title="쿠폰 추정가 기준 · 쿠폰을 적용하지 않은 즉시할인가 ' + fmtWon(immPrice) + '원 (' + immRate + '%)">즉시 ' +
-        fmtWon(immPrice) + '원 · ' + immRate + '%</div>'
+      ? '<div class="price-sub" title="공식 쿠폰(coupon/390992) 적용 대상 상품 · 정가 대비 쿠폰가 기준 ' + eff + '%">' +
+        '<span class="ps-coupon">🎟️ 쿠폰가 ' + fmtWon(cprice) + '원 (' + eff + '%)</span></div>'
       : '';
 
     return '<article class="card' + (special ? ' card-compact' : '') + '" data-id="' + esc(r.id) + '">' +
@@ -696,7 +688,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
         '<div class="tag-row">' + tags + '</div>' +
         '<div class="pname"><a class="card-link" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' +
           esc(r.base) + '</a></div>' +
-        '<div class="price-row"' + (couponOn ? ' title="쿠폰 적용 추정가"' : '') + '><span class="sale">' + fmtWon(cprice) + '원</span>' +
+        '<div class="price-row"><span class="sale">' + fmtWon(r.price) + '원</span>' +
           '<span class="off">' + disc + '%</span>' + orig + '</div>' +
         priceSub +
         change +
@@ -715,28 +707,23 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var color = (g.color && g.color !== '단일 색상') ? '<span class="gone-color">[' + esc(g.color) + ']</span>' : '';
     var prevLabel = esc((state.data && state.data.prev_label) || '전일 최종');
     var prevPrice = Number(g.prev_price || g.price || 0);
-    var prevEff = effRate(g);
     var curPrice = (g.current_price == null ? 0 : Number(g.current_price));
     var curRate = (g.current_sale_rate == null ? null : Number(g.current_sale_rate));
-    var curEff = (g.current_effective_rate == null ? curRate : Number(g.current_effective_rate));
-    var curPay = (g.current_coupon_applied && g.current_coupon_price != null) ? Number(g.current_coupon_price) : curPrice;
     var detail = '';
     if (g.gone_reason === 'sale_ended' && curPrice > 0) {
-      // 가격이 올라 쿠폰 추정 할인율이 40% 미만으로 빠진 경우: 이전가격 → 현재가격
-      var endLabel = (curEff != null && curEff > 0)
-        ? ('40% 미만 (' + curEff + '%)')
+      // 가격이 올라 즉시할인율이 40% 미만으로 빠진 경우: 이전가격 → 현재가격
+      var endLabel = (curRate != null && curRate > 0)
+        ? ('40% 미만 (' + curRate + '%)')
         : '할인 종료';
       detail = '<div class="gone-meta">' + prevLabel + ' 기준</div>' +
-        '<div class="gone-change">이전 ' + fmtWon(prevPrice) + '원 (' + prevEff + '%) → 현재 ' +
-          fmtWon(curPay) + '원' +
-          (curPay !== curPrice ? ' (쿠폰가 · 즉시 ' + fmtWon(curPrice) + '원)' : '') +
-          ' · ' + esc(endLabel) + '</div>';
+        '<div class="gone-change">이전 ' + fmtWon(prevPrice) + '원 (' + g.saleRate + '%) → 현재 ' +
+          fmtWon(curPrice) + '원 · ' + esc(endLabel) + '</div>';
     } else if (g.gone_reason === 'unknown') {
       // 확인 실패: 이전 가격만 표시
-      detail = '<div class="gone-meta">' + prevLabel + ' ' + fmtWon(prevPrice) + '원 · ' + prevEff +
+      detail = '<div class="gone-meta">' + prevLabel + ' ' + fmtWon(prevPrice) + '원 · ' + g.saleRate +
         '% · 확인 불가</div>';
     } else {
-      detail = '<div class="gone-meta">' + prevLabel + ' ' + fmtWon(prevPrice) + '원 · ' + prevEff +
+      detail = '<div class="gone-meta">' + prevLabel + ' ' + fmtWon(prevPrice) + '원 · ' + g.saleRate +
         '% · ' + esc(g.reason || '오늘 목록에서 내려감') + '</div>';
     }
     return '<a class="gone-row" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' +
@@ -759,7 +746,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var spDrops = (sp.drops || []).filter(matchRow);
     var spGone = (sp.gone || []).filter(function (g) {
       if (state.cat && g.cat !== state.cat) return false;
-      if (!matchTier(effRate(g), state.tier)) return false;
+      if (!matchTier(g.saleRate, state.tier)) return false;
       if (state.q && normQ(g.base + ' ' + g.color).indexOf(state.q) < 0) return false;
       return true;
     });
@@ -800,7 +787,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
 
     if (visible.length) {
       html.push('<section class="section" id="sec-list">' +
-        '<div class="list-note">' + esc(SORT_LABEL[state.sort]) + ' · 같은 모델의 다른 가격 카드는 붙여서 표시 · 카드 {모델명, 정가, 즉시할인가} 기준 색상 통합 · 가격·할인율은 쿠폰 추정가 기준</div>' +
+        '<div class="list-note">' + esc(SORT_LABEL[state.sort]) + ' · 같은 모델의 다른 가격 카드는 붙여서 표시 · 카드 {모델명, 정가, 즉시할인가} 기준 색상 통합 · 가격·할인율은 즉시할인가 기준</div>' +
         '<div class="cards">' + visible.map(function (r) { return cardHTML(r, null); }).join('') + '</div>' +
         '</section>');
     } else {
