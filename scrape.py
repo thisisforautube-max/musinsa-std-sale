@@ -57,6 +57,7 @@ OUTLET_URL = (
 )
 OPTIONS_URL = "https://goods-detail.musinsa.com/api2/goods/{gid}/options"
 INVENTORY_URL = "https://goods-detail.musinsa.com/api2/goods/{gid}/options/v2/prioritized-inventories"
+GONE_WORKERS = 3
 API_HEADERS = {
     "Accept": "application/json",
     "Referer": SITE + "/",
@@ -356,6 +357,146 @@ def check_one(item: Dict[str, Any]) -> Dict[str, Any]:
     res["eligible"] = bool(held)
     res["soon"] = bool(soon_labels)
     return res
+
+
+# ---------------------------------------------------------------------------
+# 내려간 상품 현재가·재고 확인
+# ---------------------------------------------------------------------------
+def fetch_gone_current(gid: int) -> Dict[str, Any]:
+    """내려간 상품 PDP의 __NEXT_DATA__에서 현재 판매가·할인율·품절 여부를 읽는다."""
+    url = PRODUCT_URL.format(gid=gid)
+    hdrs = {"Accept": "text/html,application/xhtml+xml", "Referer": SITE + "/"}
+    last = ""
+    for attempt in range(3):
+        try:
+            r = sess().get(url, headers=hdrs, timeout=25)
+            if r.status_code == 429:
+                last = "HTTP 429"
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            if r.status_code != 200:
+                last = f"HTTP {r.status_code}"
+                time.sleep(1.0 + attempt)
+                continue
+            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S)
+            if not m:
+                last = "no __NEXT_DATA__"
+                time.sleep(0.8 + attempt)
+                continue
+            pp = (json.loads(m.group(1)).get("props") or {}).get("pageProps") or {}
+            qs = (pp.get("dehydratedState") or {}).get("queries") or []
+            det: Optional[Dict[str, Any]] = None
+            for q in qs:
+                k = q.get("queryKey") or []
+                if len(k) >= 2 and k[0] == "Detail" and str(k[1]) == str(gid):
+                    det = ((q.get("state") or {}).get("data") or {}).get("data") or {}
+                    break
+            if not det:
+                last = "no detail data"
+                time.sleep(0.8 + attempt)
+                continue
+            gp = det.get("goodsPrice") or {}
+            price = to_int(gp.get("salePrice")) or to_int(gp.get("finalPrice")) or to_int(gp.get("couponPrice"))
+            normal = to_int(gp.get("normalPrice"))
+            rate = gp.get("discountRate")
+            if rate is None and normal > 0 and price > 0:
+                rate = round((normal - price) / normal * 100)
+            return {
+                "ok": True,
+                "current_price": price or None,
+                "current_normal_price": normal or None,
+                "current_sale_rate": to_int(rate),
+                "out_of_stock": bool(det.get("isOutOfStock")),
+                "on_sale": bool(gp.get("isSale")),
+            }
+        except Exception as e:  # noqa: BLE001
+            last = repr(e)[:140]
+            time.sleep(1.0 + attempt)
+    return {"ok": False, "error": last or "page failed"}
+
+
+def classify_gone_many(
+    gone_rows: List[Dict[str, Any]],
+    prev_goods: Dict[str, Dict[str, Any]],
+    candidates: Dict[str, Dict[str, Any]],
+    results: Dict[str, Dict[str, Any]],
+    workers: int = GONE_WORKERS,
+    delay: float = 0.0,
+) -> None:
+    """내려간 상품을 사유별로 나눈다.
+    - sale_ended: 타깃 사이즈 재고는 있는데 가격이 올라 40% 미만이 된 경우
+    - sold_out  : 타깃 사이즈 재고 없음 / 상품 품절·판매 종료
+    - unknown   : 확인 실패 (지어내지 않고 이전 가격만 남긴다)
+    """
+    todo: List[Dict[str, Any]] = []
+    for g in gone_rows:
+        gid = str(g["goodsNo"])
+        g["prev_price"] = int(g.get("price") or 0)
+        g["current_price"] = None
+        g["current_sale_rate"] = None
+        g["current_normal_price"] = None
+        g["in_stock"] = None
+        if gid in candidates and gid in results and not results[gid].get("error") \
+                and not (results[gid].get("held") or []):
+            # 이번에도 40%↑ 세일관·아울렛관 후보였지만 타깃 사이즈 재고가 빠진 경우
+            g["gone_reason"] = "sold_out"
+            g["in_stock"] = False
+            g["reason"] = "보유 사이즈 품절"
+        else:
+            g["gone_reason"] = "unknown"
+            g["reason"] = "확인 불가"
+            todo.append(g)
+
+    if not todo:
+        return
+
+    def work(g: Dict[str, Any]) -> None:
+        gid = int(g["goodsNo"])
+        cur = fetch_gone_current(gid)
+        if not cur.get("ok"):
+            g["gone_reason"] = "unknown"
+            g["reason"] = "확인 불가"
+            return
+        g["current_price"] = cur.get("current_price")
+        g["current_normal_price"] = cur.get("current_normal_price")
+        g["current_sale_rate"] = cur.get("current_sale_rate")
+        rate = cur.get("current_sale_rate")
+        if cur.get("out_of_stock") or rate is None or rate >= 40:
+            g["gone_reason"] = "sold_out"
+            g["in_stock"] = False
+            g["reason"] = "품절·세일 종료"
+            return
+        pg = prev_goods.get(str(gid)) or {}
+        cat1 = pg.get("cat1") or ("바지" if g.get("cat") == "하의" else "상의")
+        st = check_one({"goodsNo": gid, "cat1": cat1})
+        if st.get("error"):
+            g["gone_reason"] = "unknown"
+            g["reason"] = "확인 불가"
+            return
+        held = st.get("held") or []
+        g["in_stock"] = bool(held)
+        if held:
+            g["gone_reason"] = "sale_ended"
+            g["reason"] = "할인 종료" if not rate else "40% 미만"
+        else:
+            g["gone_reason"] = "sold_out"
+            g["reason"] = "보유 사이즈 품절"
+
+    t0 = time.time()
+    done = 0
+    total = len(todo)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(work, g): g for g in todo}
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception as e:  # noqa: BLE001
+                print(f"  내려간 상품 확인 오류: {e!r}", file=sys.stderr, flush=True)
+            done += 1
+            if done % 20 == 0 or done == total:
+                print(f"  내려간 상품 현재가·재고 확인 {done}/{total} · {time.time() - t0:.0f}s 경과", flush=True)
+            if delay:
+                time.sleep(delay)
 
 
 def check_stock_many(
@@ -789,6 +930,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     rows = order_rows_by_model(rows)
 
     new_rows, drop_rows, gone_rows = compute_specials(rows, prev_goods, candidates, error_ids)
+    if gone_rows:
+        classify_gone_many(gone_rows, prev_goods, candidates, results, workers=GONE_WORKERS, delay=args.delay)
+        se = sum(1 for g in gone_rows if g.get("gone_reason") == "sale_ended")
+        so = sum(1 for g in gone_rows if g.get("gone_reason") == "sold_out")
+        un = sum(1 for g in gone_rows if g.get("gone_reason") == "unknown")
+        print(f"내려간 상품 사유: 할인 종료·40% 미만(sale_ended) {se} · 품절(sold_out) {so} · 확인 불가(unknown) {un}", flush=True)
 
     # 3) 썸네일 (재고 있는 색상 전부 + 내려간 상품)
     entries: List[Tuple[int, str]] = []
@@ -821,6 +968,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "new": len(new_rows),
         "drops": len(drop_rows),
         "gone": len(gone_rows),
+        "goneSaleEnded": sum(1 for g in gone_rows if g.get("gone_reason") == "sale_ended"),
+        "goneSoldOut": sum(1 for g in gone_rows if g.get("gone_reason") == "sold_out"),
+        "goneUnknown": sum(1 for g in gone_rows if g.get("gone_reason") == "unknown"),
         "candidates": len(candidates),
         "stockErrors": len(error_ids),
         "fallback": sum(1 for r in results.values() if r.get("fallback")),

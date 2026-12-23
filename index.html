@@ -276,6 +276,11 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
 }
 .gone-color{font-weight:800;color:var(--sub);margin-left:3px}
 .gone-meta{font-size:11px;color:var(--quiet);margin-top:2px}
+.gone-change{
+  display:inline-block;font-size:11.5px;font-weight:800;line-height:1.4;margin-top:4px;
+  color:var(--accent-text);background:var(--accent-bg);border-radius:6px;padding:3px 7px;
+  word-break:break-word;
+}
 
 .empty{
   background:var(--card);border:1px dashed var(--line-strong);border-radius:13px;
@@ -330,12 +335,21 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   'use strict';
 
   var SORT_KEY = 'musinsa_sort';
-  var SORTS = ['disc', 'price_asc', 'price_desc'];
-  var SORT_LABEL = { disc: '할인율 높은순', price_asc: '가격 낮은순', price_desc: '가격 높은순' };
+  var SORTS = ['disc', 'disc_asc', 'price_asc', 'price_desc'];
+  var SORT_LABEL = { disc: '할인율 높은순', disc_asc: '할인율 낮은순', price_asc: '가격 낮은순', price_desc: '가격 높은순' };
   var CAT_ORDER = ['', '아우터', '니트', '상의', '하의'];
   var CAT_LABEL = { '': '전체', '아우터': '아우터', '니트': '니트', '상의': '상의', '하의': '하의' };
-  var TIERS = [40, 50, 60];
-  var TIER_LABEL = { 40: '전체 40%↑', 50: '50%↑', 60: '60%↑' };
+  // 할인율 필터는 구간별: all(40%↑ 전체) · 40(40~49%) · 50(50~59%) · 60(60~100%)
+  var TIERS = ['all', '40', '50', '60'];
+  var TIER_LABEL = { all: '전체', '40': '40%', '50': '50%', '60': '60%↑' };
+  var TIER_TITLE = { all: '40% 이상 전체 (40~100%)', '40': '40~49%', '50': '50~59%', '60': '60~100%' };
+  function matchTier(rate, tier) {
+    var r = Number(rate || 0);
+    if (tier === '40') return r >= 40 && r < 50;
+    if (tier === '50') return r >= 50 && r < 60;
+    if (tier === '60') return r >= 60;
+    return r >= 40;
+  }
 
   function loadSort() {
     try {
@@ -348,7 +362,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     try { sessionStorage.setItem(SORT_KEY, state.sort); } catch (e) {}
   }
 
-  var state = { data: null, cat: '', tier: 40, q: '', sort: loadSort(), loading: false, lastLoad: 0, goneOpen: false };
+  var state = { data: null, cat: '', tier: 'all', q: '', sort: loadSort(), loading: false, lastLoad: 0, goneOpen: false };
   var searchTimer = null;
 
   var el = {
@@ -460,7 +474,8 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     el.catRow.innerHTML = html;
 
     el.tierRow.innerHTML = TIERS.map(function (t) {
-      return '<button type="button" class="chip' + (state.tier === t ? ' active' : '') + '" data-tier="' + t + '">' +
+      return '<button type="button" class="chip' + (state.tier === t ? ' active' : '') + '" data-tier="' + t + '" title="' +
+        esc(TIER_TITLE[t]) + '" aria-label="' + esc(TIER_TITLE[t]) + '">' +
         esc(TIER_LABEL[t]) + '</button>';
     }).join('');
 
@@ -471,7 +486,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i];
       if (n.hasAttribute('data-cat')) n.classList.toggle('active', n.getAttribute('data-cat') === state.cat);
-      if (n.hasAttribute('data-tier')) n.classList.toggle('active', Number(n.getAttribute('data-tier')) === state.tier);
+      if (n.hasAttribute('data-tier')) n.classList.toggle('active', n.getAttribute('data-tier') === state.tier);
     }
     el.sortBtn.textContent = SORT_LABEL[state.sort] + ' ↕';
   }
@@ -479,7 +494,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   // --------------------------------------------------------------- filtering
   function matchRow(r) {
     if (state.cat && r.cat !== state.cat) return false;
-    if ((r.saleRate || 0) < state.tier) return false;
+    if (!matchTier(r.saleRate, state.tier)) return false;
     if (state.q) {
       var hay = normQ(r.base + ' ' + (r.colors || []).map(function (c) { return c.color; }).join(' '));
       if (hay.indexOf(state.q) < 0) return false;
@@ -496,12 +511,15 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     arr.forEach(function (m) {
       if (state.sort === 'disc') {
         m.rows.sort(function (a, b) { return (b.saleRate - a.saleRate) || (a.price - b.price); });
+      } else if (state.sort === 'disc_asc') {
+        m.rows.sort(function (a, b) { return (a.saleRate - b.saleRate) || (a.price - b.price); });
       } else if (state.sort === 'price_asc') {
         m.rows.sort(function (a, b) { return (a.price - b.price) || (b.saleRate - a.saleRate); });
       } else {
         m.rows.sort(function (a, b) { return (b.price - a.price) || (b.saleRate - a.saleRate); });
       }
       m.top = Math.max.apply(null, m.rows.map(function (r) { return r.saleRate; }));
+      m.low = Math.min.apply(null, m.rows.map(function (r) { return r.saleRate; }));
       m.rev = Math.max.apply(null, m.rows.map(function (r) { return r.reviewCount || 0; }));
       m.minp = Math.min.apply(null, m.rows.map(function (r) { return r.price; }));
       m.maxp = Math.max.apply(null, m.rows.map(function (r) { return r.price; }));
@@ -509,6 +527,8 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     function byBase(a, b) { return a.base.localeCompare(b.base, 'ko'); }
     if (state.sort === 'disc') {
       arr.sort(function (a, b) { return (b.top - a.top) || (b.rev - a.rev) || byBase(a, b); });
+    } else if (state.sort === 'disc_asc') {
+      arr.sort(function (a, b) { return (a.low - b.low) || (a.minp - b.minp) || byBase(a, b); });
     } else if (state.sort === 'price_asc') {
       arr.sort(function (a, b) { return (a.minp - b.minp) || (b.top - a.top) || byBase(a, b); });
     } else {
@@ -595,12 +615,32 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
       ? '<img src="' + esc(g.thumb) + '" alt="" loading="lazy" decoding="async" data-ext="' + esc(ext) + '">'
       : (ext ? '<img src="' + esc(ext) + '" alt="" loading="lazy" decoding="async">' : '<span aria-hidden="true">👕</span>');
     var color = (g.color && g.color !== '단일 색상') ? '<span class="gone-color">[' + esc(g.color) + ']</span>' : '';
+    var prevLabel = esc((state.data && state.data.prev_label) || '전일 최종');
+    var prevPrice = Number(g.prev_price || g.price || 0);
+    var curPrice = (g.current_price == null ? 0 : Number(g.current_price));
+    var curRate = (g.current_sale_rate == null ? null : Number(g.current_sale_rate));
+    var detail = '';
+    if (g.gone_reason === 'sale_ended' && curPrice > 0) {
+      // 가격이 올라 40% 미만으로 빠진 경우: 이전가격 → 현재가격
+      var endLabel = (curRate != null && curRate > 0)
+        ? ('40% 미만' + (curRate ? ' (' + curRate + '%)' : ''))
+        : '할인 종료';
+      detail = '<div class="gone-meta">' + prevLabel + ' 기준</div>' +
+        '<div class="gone-change">이전 ' + fmtWon(prevPrice) + '원 (' + g.saleRate + '%) → 현재 ' +
+          fmtWon(curPrice) + '원 · ' + esc(endLabel) + '</div>';
+    } else if (g.gone_reason === 'unknown') {
+      // 확인 실패: 이전 가격만 표시
+      detail = '<div class="gone-meta">' + prevLabel + ' ' + fmtWon(prevPrice) + '원 · ' + g.saleRate +
+        '% · 확인 불가</div>';
+    } else {
+      detail = '<div class="gone-meta">' + prevLabel + ' ' + fmtWon(prevPrice) + '원 · ' + g.saleRate +
+        '% · ' + esc(g.reason || '오늘 목록에서 내려감') + '</div>';
+    }
     return '<a class="gone-row" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' +
       '<div class="gone-thumb">' + imgHTML + '</div>' +
       '<div class="gone-info">' +
         '<div class="gone-main">' + esc(g.base) + color + '</div>' +
-        '<div class="gone-meta">' + esc((state.data && state.data.prev_label) || '전일 최종') + ' ' +
-          fmtWon(g.price) + '원 · ' + g.saleRate + '% · ' + esc(g.reason || '오늘 목록에서 내려감') + '</div>' +
+        detail +
       '</div>' +
     '</a>';
   }
@@ -616,7 +656,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var spDrops = (sp.drops || []).filter(matchRow);
     var spGone = (sp.gone || []).filter(function (g) {
       if (state.cat && g.cat !== state.cat) return false;
-      if ((g.saleRate || 0) < state.tier) return false;
+      if (!matchTier(g.saleRate, state.tier)) return false;
       if (state.q && normQ(g.base + ' ' + g.color).indexOf(state.q) < 0) return false;
       return true;
     });
@@ -669,7 +709,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     bindImgFallbacks(el.content);
 
     var total = all.length;
-    var filtered = state.cat || state.q || state.tier !== 40;
+    var filtered = state.cat || state.q || state.tier !== 'all';
     el.count.innerHTML = visible.length + '개 표시 중' +
       (filtered ? '<span class="count-total"> / 전체 ' + total + '개</span>' : '');
 
@@ -706,7 +746,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   // ------------------------------------------------------------------ actions
   function resetAll() {
     state.cat = '';
-    state.tier = 40;
+    state.tier = 'all';
     state.q = '';
     state.sort = 'disc';
     state.goneOpen = false;
@@ -763,7 +803,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
   el.tierRow.addEventListener('click', function (ev) {
     var t = ev.target.closest ? ev.target.closest('.chip') : null;
     if (!t) return;
-    state.tier = Number(t.getAttribute('data-tier')) || 40;
+    state.tier = t.getAttribute('data-tier') || 'all';
     refreshChipStates();
     if (state.data) render();
     window.scrollTo({ top: 0, behavior: 'smooth' });
