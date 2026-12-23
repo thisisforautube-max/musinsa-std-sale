@@ -1,9 +1,9 @@
-/* 무신사 스탠다드 40%↑ PWA Service Worker (v2: 사이즈 칩 통일)
+/* 무신사 스탠다드 40%↑ PWA Service Worker (v3: 품절(내려감) 기본 접힘 토글)
  * - data.json : network-first (최신 데이터 우선, 오프라인일 때 캐시)
  * - 페이지(navigation) : network-first, 오프라인일 때 캐시된 index.html
  * - 썸네일·정적 파일 : cache-first (같은 출처만. 외부 CDN·이미지는 브라우저에 맡김)
  */
-var CACHE_NAME = 'musinsa-pwa-v2';
+var CACHE_NAME = 'musinsa-pwa-v3';
 var APP_SHELL = [
   './',
   './index.html',
