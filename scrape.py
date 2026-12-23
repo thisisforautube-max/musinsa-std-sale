@@ -65,6 +65,8 @@ API_HEADERS = {
 }
 
 MAX_PAGES = 80
+MIN_SALE_RATE = 35          # 수집 기준(즉시할인율) — 쿠폰 반영 후 40%↑만 최종 포함
+MIN_EFFECTIVE_RATE = 40     # 최종 data.json 포함 기준(쿠폰 추정 할인율)
 THUMB_SIZE = 160
 THUMB_QUALITY = 76
 STOCK_WORKERS = 3
@@ -127,6 +129,79 @@ def to_int(v: Any) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 쿠폰 규칙 (coupons.json — 공개 규칙만 두고 계정 정보는 넣지 않는다)
+# ---------------------------------------------------------------------------
+def load_coupon(out_dir: Path, now: datetime) -> Optional[Dict[str, Any]]:
+    """coupons.json을 읽는다. expires(YYYY-MM-DD)가 오늘 KST 날짜보다 이전이면 active=False."""
+    p = out_dir / "coupons.json"
+    if not p.exists():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        print(f"coupons.json 읽기 실패: {e}", file=sys.stderr, flush=True)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    c: Dict[str, Any] = dict(raw)
+    c["rate"] = float(raw.get("rate") or 0)
+    c["min_price"] = to_int(raw.get("min_price"))
+    c["max_discount"] = to_int(raw.get("max_discount"))
+    active = c["rate"] > 0
+    exp_s = str(raw.get("expires") or "").strip()
+    if exp_s:
+        try:
+            exp = datetime.strptime(exp_s[:10], "%Y-%m-%d").replace(tzinfo=KST)
+            if now.astimezone(KST).date() > exp.date():
+                active = False
+        except ValueError:
+            print(f"coupons.json expires 형식 오류: {exp_s}", file=sys.stderr, flush=True)
+            active = False
+    c["active"] = active
+    return c
+
+
+def coupon_fields(price: int, normal: int, sale_rate: int, coupon: Optional[Dict[str, Any]]
+                  ) -> Tuple[int, int, bool]:
+    """(쿠폰 추정가, 쿠폰 추정 할인율, 쿠폰 적용 여부).
+    price >= min_price 이면 coupon_disc = min(round(price*rate/100), max_discount).
+    normal 이 0이면 할인율은 기존 saleRate."""
+    price = int(price or 0)
+    normal = int(normal or 0)
+    rate = float((coupon or {}).get("rate") or 0)
+    min_price = int((coupon or {}).get("min_price") or 0)
+    max_disc = int((coupon or {}).get("max_discount") or 0)
+    applied = False
+    if coupon and coupon.get("active") and rate > 0 and price >= min_price:
+        disc = round(price * rate / 100)
+        if max_disc > 0:
+            disc = min(disc, max_disc)
+        if disc > 0:
+            applied = True
+            coupon_price = price - disc
+        else:
+            coupon_price = price
+    else:
+        coupon_price = price
+    if normal > 0:
+        eff = int(round((normal - coupon_price) / normal * 100))
+    else:
+        eff = int(sale_rate or 0)
+    return coupon_price, eff, applied
+
+
+def apply_coupon(it: Dict[str, Any], coupon: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    price = to_int(it.get("price"))
+    normal = to_int(it.get("normalPrice"))
+    sale_rate = to_int(it.get("saleRate"))
+    cp, eff, applied = coupon_fields(price, normal, sale_rate, coupon)
+    it["couponPrice"] = cp
+    it["effectiveRate"] = eff
+    it["couponApplied"] = applied
+    return it
+
+
+# ---------------------------------------------------------------------------
 # 무신사 목록 수집
 # ---------------------------------------------------------------------------
 def fetch_json(url: str, retries: int = 4, timeout: int = 20) -> Dict[str, Any]:
@@ -155,7 +230,8 @@ def fetch_json(url: str, retries: int = 4, timeout: int = 20) -> Dict[str, Any]:
 
 
 def collect_candidates() -> Dict[str, Dict[str, Any]]:
-    """세일관 + 아울렛관을 할인율순으로 순회해 40%↑ 남성·공용 상의/아우터/바지 후보를 모은다."""
+    """세일관 + 아울렛관을 할인율순으로 순회해 35%↑ 남성·공용 상의/아우터/바지 후보를 모은다.
+    (쿠폰 반영 후 40%↑만 최종 포함되므로 35~39%도 수집한다.)"""
     items: Dict[str, Dict[str, Any]] = {}
     for kind, start_url in (("sale", SALE_URL), ("outlet", OUTLET_URL)):
         url = start_url
@@ -173,7 +249,7 @@ def collect_candidates() -> Dict[str, Dict[str, Any]]:
                     min_rate = min(min_rate, sr)
                 else:
                     continue
-                if sr < 40 or it.get("isSoldOut"):
+                if sr < MIN_SALE_RATE or it.get("isSoldOut"):
                     continue
                 cat1 = it.get("displayCategoryDepth1Name", "")
                 if cat1 not in ("상의", "아우터", "바지"):
@@ -200,8 +276,8 @@ def collect_candidates() -> Dict[str, Dict[str, Any]]:
                 else:
                     prev["isOutlet"] = prev["isOutlet"] or (kind == "outlet")
             pag = data.get("pagination") or {}
-            print(f"  [{kind}] page {page}: {len(lst)}개 (40%↑ 후보 누적 {len(items)})", flush=True)
-            if min_rate < 40 or not pag.get("hasNext"):
+            print(f"  [{kind}] page {page}: {len(lst)}개 ({MIN_SALE_RATE}%↑ 후보 누적 {len(items)})", flush=True)
+            if min_rate < MIN_SALE_RATE or not pag.get("hasNext"):
                 break
             url = pag.get("nextPageUrl")
     return items
@@ -422,9 +498,10 @@ def classify_gone_many(
     results: Dict[str, Dict[str, Any]],
     workers: int = GONE_WORKERS,
     delay: float = 0.0,
+    coupon: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """내려간 상품을 사유별로 나눈다.
-    - sale_ended: 타깃 사이즈 재고는 있는데 가격이 올라 40% 미만이 된 경우
+    """내려간 상품을 사유별로 나눈다 (기준: 쿠폰 추정 할인율 40%).
+    - sale_ended: 타깃 사이즈 재고는 있는데 가격이 올라 쿠폰 추정 할인율이 40% 미만이 된 경우
     - sold_out  : 타깃 사이즈 재고 없음 / 상품 품절·판매 종료
     - unknown   : 확인 실패 (지어내지 않고 이전 가격만 남긴다)
     """
@@ -432,9 +509,13 @@ def classify_gone_many(
     for g in gone_rows:
         gid = str(g["goodsNo"])
         g["prev_price"] = int(g.get("price") or 0)
+        g["prev_effective_rate"] = int(g.get("effectiveRate") or g.get("saleRate") or 0)
         g["current_price"] = None
         g["current_sale_rate"] = None
         g["current_normal_price"] = None
+        g["current_coupon_price"] = None
+        g["current_coupon_applied"] = False
+        g["current_effective_rate"] = None
         g["in_stock"] = None
         if gid in candidates and gid in results and not results[gid].get("error") \
                 and not (results[gid].get("held") or []):
@@ -457,11 +538,21 @@ def classify_gone_many(
             g["gone_reason"] = "unknown"
             g["reason"] = "확인 불가"
             return
-        g["current_price"] = cur.get("current_price")
-        g["current_normal_price"] = cur.get("current_normal_price")
-        g["current_sale_rate"] = cur.get("current_sale_rate")
+        cur_price = cur.get("current_price")
+        cur_normal = cur.get("current_normal_price")
         rate = cur.get("current_sale_rate")
-        if cur.get("out_of_stock") or rate is None or rate >= 40:
+        g["current_price"] = cur_price
+        g["current_normal_price"] = cur_normal
+        g["current_sale_rate"] = rate
+        if cur_price:
+            cp, eff, applied = coupon_fields(
+                to_int(cur_price), to_int(cur_normal), to_int(rate), coupon)
+            g["current_coupon_price"] = cp
+            g["current_coupon_applied"] = bool(applied)
+            g["current_effective_rate"] = eff
+        else:
+            eff = None
+        if cur.get("out_of_stock") or eff is None or eff >= MIN_EFFECTIVE_RATE:
             g["gone_reason"] = "sold_out"
             g["in_stock"] = False
             g["reason"] = "품절·세일 종료"
@@ -671,6 +762,8 @@ def build_rows(eligible_goods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             score = 0.0
         outlets = [bool(g.get("isOutlet")) for g in gs]
         otype = "outlet" if all(outlets) else ("sale" if not any(outlets) else "mixed")
+        cp = int(g0.get("couponPrice") if g0.get("couponPrice") is not None else price)
+        eff = int(g0.get("effectiveRate") if g0.get("effectiveRate") is not None else (g0.get("saleRate") or 0))
         rows.append({
             "id": f"{base}|{normal}|{price}",
             "base": base,
@@ -680,6 +773,10 @@ def build_rows(eligible_goods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "normalPrice": normal,
             "price": price,
             "saleRate": int(g0.get("saleRate") or 0),
+            "couponPrice": cp,
+            "couponApplied": bool(g0.get("couponApplied")),
+            "couponSave": max(0, price - cp),
+            "effectiveRate": eff,
             "saving": normal - price,
             "otype": otype,
             "reviewCount": rev,
@@ -700,8 +797,9 @@ def order_rows_by_model(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ordered: List[Dict[str, Any]] = []
     model_meta = []
     for base, rl in models.items():
-        rl.sort(key=lambda r: (-r["saleRate"], r["price"]))
-        top_rate = max(r["saleRate"] for r in rl)
+        rl.sort(key=lambda r: (-int(r.get("effectiveRate") or 0), -int(r.get("saleRate") or 0),
+                               int(r.get("couponPrice") or r["price"])))
+        top_rate = max(int(r.get("effectiveRate") or 0) for r in rl)
         top_rev = max(r["reviewCount"] for r in rl)
         for r in rl:
             r["modelMulti"] = len(rl) > 1
@@ -741,7 +839,7 @@ def compute_specials(
             if pg:
                 oldp = int(pg.get("price") or 0)
                 if oldp > r["price"]:
-                    old_prices.append((oldp, int(pg.get("saleRate") or 0)))
+                    old_prices.append((oldp, int(pg.get("effectiveRate") or pg.get("saleRate") or 0)))
 
         if old_prices:
             oldp, oldrate = max(old_prices, key=lambda x: x[0] - r["price"])
@@ -771,14 +869,17 @@ def compute_specials(
             "normalPrice": int(pg.get("normalPrice") or 0),
             "price": int(pg.get("price") or 0),
             "saleRate": int(pg.get("saleRate") or 0),
+            "effectiveRate": int(pg.get("effectiveRate") or pg.get("saleRate") or 0),
+            "couponPrice": int(pg.get("couponPrice") or pg.get("price") or 0),
             "thumb": "",
             "thumbnail": pg.get("thumbnail", ""),
             "reason": reason,
         })
 
-    new_rows.sort(key=lambda r: (-r["saleRate"], r["price"], r["base"]))
-    drop_rows.sort(key=lambda r: (-r["drop"], -r["saleRate"], r["price"], r["base"]))
-    gone_rows.sort(key=lambda g: (-g["saleRate"], g["price"], g["base"], g["color"]))
+    new_rows.sort(key=lambda r: (-int(r.get("effectiveRate") or 0), r["price"], r["base"]))
+    drop_rows.sort(key=lambda r: (-r["drop"], -int(r.get("effectiveRate") or 0), r["price"], r["base"]))
+    gone_rows.sort(key=lambda g: (-int(g.get("effectiveRate") or g.get("saleRate") or 0),
+                                 g["price"], g["base"], g["color"]))
     return new_rows, drop_rows, gone_rows
 
 
@@ -797,6 +898,9 @@ def make_snapshot(rows: List[Dict[str, Any]], now: datetime) -> Dict[str, Any]:
                 "normalPrice": r["normalPrice"],
                 "price": r["price"],
                 "saleRate": r["saleRate"],
+                "couponPrice": int(r.get("couponPrice") if r.get("couponPrice") is not None else r["price"]),
+                "effectiveRate": int(r.get("effectiveRate") if r.get("effectiveRate") is not None else r["saleRate"]),
+                "couponApplied": bool(r.get("couponApplied")),
                 "held": c["held"],
                 "thumb": f"thumbs/{int(c['goodsNo'])}.jpg",
                 "thumbnail": c.get("thumbnail", ""),
@@ -836,7 +940,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     prev_path = out_dir / "prev_day_snapshot.json"
 
     now = datetime.now(KST)
-    print(f"[{now:%Y-%m-%d %H:%M:%S} KST] 무신사 스탠다드 40%↑ 수집 시작", flush=True)
+    print(f"[{now:%Y-%m-%d %H:%M:%S} KST] 무신사 스탠다드 40%↑(쿠폰 추정가 기준) 수집 시작", flush=True)
+
+    coupon = load_coupon(out_dir, now)
+    if coupon:
+        print(
+            f"쿠폰 규칙: {coupon.get('name')} · {coupon.get('rate'):g}% · 최소 {coupon.get('min_price'):,}원 · "
+            f"최대 {coupon.get('max_discount'):,}원 · 만료 {coupon.get('expires')} · "
+            f"{'적용' if coupon.get('active') else '기간 지나 미적용'}",
+            flush=True,
+        )
+    else:
+        print("쿠폰 규칙 없음 (coupons.json 없음 또는 읽기 실패) — 즉시할인율 기준", flush=True)
 
     prev_snapshot: Optional[Dict[str, Any]] = None
     if prev_path.exists():
@@ -864,6 +979,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         harvest = json.loads(Path(args.harvest_in).read_text(encoding="utf-8"))
         candidates = {str(k): v for k, v in harvest["candidates"].items()}
         results = {str(k): v for k, v in harvest["results"].items()}
+        for it in candidates.values():
+            apply_coupon(it, coupon)
+        for gid in [g for g, it in candidates.items() if int(it["effectiveRate"]) < MIN_EFFECTIVE_RATE]:
+            candidates.pop(gid)
         print(f"원본 재사용: 후보 {len(candidates)}개 · 재고 결과 {len(results)}개", flush=True)
     else:
         try:
@@ -871,15 +990,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as e:  # noqa: BLE001
             print(f"목록 수집 실패: {e}", file=sys.stderr, flush=True)
             return 1
-        print(f"40%↑ 후보: {len(candidates)}개", flush=True)
+        print(f"{MIN_SALE_RATE}%↑ 후보: {len(candidates)}개", flush=True)
         if len(candidates) < 50:
             print("후보가 너무 적어 중단합니다.", file=sys.stderr, flush=True)
             return 1
 
-        prev_count = len(prev_goods)
-        if prev_count >= 100 and len(candidates) < prev_count * 0.4:
+        # 쿠폰 적용 추정가 계산 → 쿠폰 추정 할인율 40%↑만 재고 확인·최종 포함
+        for it in candidates.values():
+            apply_coupon(it, coupon)
+        coupon_added = sum(
+            1 for it in candidates.values()
+            if int(it.get("saleRate") or 0) < MIN_EFFECTIVE_RATE and int(it["effectiveRate"]) >= MIN_EFFECTIVE_RATE
+        )
+        dropped = [g for g, it in candidates.items() if int(it["effectiveRate"]) < MIN_EFFECTIVE_RATE]
+        for gid in dropped:
+            candidates.pop(gid)
+        print(
+            f"쿠폰 반영 후 {MIN_EFFECTIVE_RATE}%↑ 후보: {len(candidates)}개 "
+            f"(35~39% 중 쿠폰으로 편입 {coupon_added} · 기준 미달 제외 {len(dropped)})",
+            flush=True,
+        )
+        if len(candidates) < 50:
+            print("쿠폰 반영 후보가 너무 적어 중단합니다.", file=sys.stderr, flush=True)
+            return 1
+
+        base_count = len(old_goods) or len(prev_goods)
+        if base_count >= 100 and len(candidates) < base_count * 0.3:
             print(
-                f"후보 수가 비정상적으로 적어 중단합니다 ({len(candidates)}개 / 전일 {prev_count}개).",
+                f"후보 수가 비정상적으로 적어 중단합니다 ({len(candidates)}개 / 직전 {base_count}개).",
                 file=sys.stderr, flush=True,
             )
             return 1
@@ -917,6 +1055,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         rec = results.get(gid) or {}
         if not rec.get("eligible") or not rec.get("held"):
             continue
+        if int(it.get("effectiveRate") if it.get("effectiveRate") is not None
+                else it.get("saleRate") or 0) < MIN_EFFECTIVE_RATE:
+            continue
         g = dict(it)
         g["held"] = rec["held"]
         g["soon"] = bool(rec.get("soon"))
@@ -931,7 +1072,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     new_rows, drop_rows, gone_rows = compute_specials(rows, prev_goods, candidates, error_ids)
     if gone_rows:
-        classify_gone_many(gone_rows, prev_goods, candidates, results, workers=GONE_WORKERS, delay=args.delay)
+        classify_gone_many(gone_rows, prev_goods, candidates, results, workers=GONE_WORKERS,
+                           delay=args.delay, coupon=coupon)
         se = sum(1 for g in gone_rows if g.get("gone_reason") == "sale_ended")
         so = sum(1 for g in gone_rows if g.get("gone_reason") == "sold_out")
         un = sum(1 for g in gone_rows if g.get("gone_reason") == "unknown")
@@ -956,14 +1098,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             if p.exists() and p.stat().st_size > 400:
                 g["thumb"] = f"thumbs/{g['goodsNo']}.jpg"
 
-    # 4) data.json
+    # 4) data.json (할인율 구간은 모두 쿠폰 추정 할인율 effectiveRate 기준)
     counts = {
         "rows": len(rows),
         "models": len({r["base"] for r in rows}),
         "goods": sum(len(r["colors"]) for r in rows),
         "ge40": len(rows),
-        "ge50": sum(1 for r in rows if r["saleRate"] >= 50),
-        "ge60": sum(1 for r in rows if r["saleRate"] >= 60),
+        "ge50": sum(1 for r in rows if r["effectiveRate"] >= 50),
+        "ge60": sum(1 for r in rows if r["effectiveRate"] >= 60),
+        "couponApplied": sum(1 for r in rows if r.get("couponApplied")),
+        "couponAdded": sum(1 for r in rows if int(r.get("saleRate") or 0) < MIN_EFFECTIVE_RATE
+                           and int(r.get("effectiveRate") or 0) >= MIN_EFFECTIVE_RATE),
+        "saleRateGe40": sum(1 for r in rows if int(r.get("saleRate") or 0) >= MIN_EFFECTIVE_RATE),
         "cats": {c: sum(1 for r in rows if r["cat"] == c) for c in CATS},
         "new": len(new_rows),
         "drops": len(drop_rows),
@@ -977,7 +1123,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     payload = {
-        "schema": 1,
+        "schema": 2,
+        "coupon": coupon,
         "generated_at": f"{now:%Y-%m-%d %H:%M} KST",
         "generated_at_iso": now.isoformat(timespec="seconds"),
         "date": f"{now:%Y-%m-%d}",
@@ -996,6 +1143,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "data.json 저장: "
         f"카드 {counts['rows']}개 (모델 {counts['models']} · 색상 {counts['goods']}) · "
         f"50%↑ {counts['ge50']} · 60%↑ {counts['ge60']} · "
+        f"쿠폰 적용 {counts['couponApplied']} (35~39% 편입 {counts['couponAdded']}) · "
         f"카테고리 {counts['cats']} | "
         f"특이사항 신규 {counts['new']} · 인하 {counts['drops']} · 내려감 {counts['gone']}",
         flush=True,

@@ -1,9 +1,9 @@
-/* 무신사 스탠다드 40%↑ PWA Service Worker (v4: 품절 사유·이전가격→현재가격 · 할인율 구간 필터 · 할인율 낮은순 정렬)
+/* 무신사 스탠다드 40%↑ PWA Service Worker (v5: 쿠폰 10% 추정가 반영 · 35%↑ 후보 수집 · effectiveRate 기준 필터·정렬)
  * - data.json : network-first (최신 데이터 우선, 오프라인일 때 캐시)
  * - 페이지(navigation) : network-first, 오프라인일 때 캐시된 index.html
  * - 썸네일·정적 파일 : cache-first (같은 출처만. 외부 CDN·이미지는 브라우저에 맡김)
  */
-var CACHE_NAME = 'musinsa-pwa-v4';
+var CACHE_NAME = 'musinsa-pwa-v5';
 var APP_SHELL = [
   './',
   './index.html',
