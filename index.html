@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>🖤 무신사 스탠다드 40%↑</title>
+<title>🖤 디그샷(무탠다드)</title>
 <meta name="description" content="무신사 스탠다드 남성 아울렛·특가 40% 이상 상품(상의·아우터 L, 하의 32 재고 있음)을 매일 11:10·19:00에 자동 갱신해 보여주는 앱">
 <meta name="theme-color" content="#f3f4f6" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="무탠다드 40%↑">
+<meta name="apple-mobile-web-app-title" content="디그샷(무탠다드)">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -321,7 +321,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
 <header class="topbar" id="topbar">
   <div class="topbar-inner">
     <div class="title-row">
-      <h1><button class="home-btn" id="homeBtn" type="button" title="필터·정렬 초기화 · 맨 위로">🖤 무신사 스탠다드 40%↑</button></h1>
+      <h1><button class="home-btn" id="homeBtn" type="button" title="필터·정렬 초기화 · 맨 위로">🖤 디그샷(무탠다드)</button></h1>
       <div class="updated-wrap">
         <span class="updated" id="updatedText">불러오는 중…</span>
         <button class="refresh-btn" id="refreshBtn" type="button" aria-label="새로고침" title="새로고침">↻</button>
@@ -660,10 +660,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     }).join('');
 
     var catTxt = r.cat2 ? (r.cat1 + ' · ' + r.cat2) : (r.cat1 || '');
-    var revTxt = r.reviewCount
-      ? ('후기 ' + fmtWon(r.reviewCount) + '개' + (r.reviewScore ? ' ★' + Number(r.reviewScore).toFixed(1) : ''))
-      : '';
-    var meta = [catTxt, revTxt].filter(Boolean).map(esc).join(' · ');
+    var meta = catTxt;
 
     var change = '';
     if (special === 'new') {
