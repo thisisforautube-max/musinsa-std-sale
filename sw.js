@@ -1,9 +1,9 @@
-/* 디그샷(무탠다드) PWA Service Worker (v7: 이름 변경 · 카드 메타 정리 · 즉시할인율 40%↑ 기준 · 공식 쿠폰 적용 상품(coupon/390992)만 쿠폰가 보조 표기)
+/* 디그샷(무탠다드) PWA Service Worker (v8: 특이사항 변동 0건일 때도 한 줄 항상 표시 · v7: 이름 변경 · 카드 메타 정리 · 즉시할인율 40%↑ 기준 · 공식 쿠폰 적용 상품(coupon/390992)만 쿠폰가 보조 표기)
  * - data.json : network-first (최신 데이터 우선, 오프라인일 때 캐시)
  * - 페이지(navigation) : network-first, 오프라인일 때 캐시된 index.html
  * - 썸네일·정적 파일 : cache-first (같은 출처만. 외부 CDN·이미지는 브라우저에 맡김)
  */
-var CACHE_NAME = 'musinsa-pwa-v7';
+var CACHE_NAME = 'musinsa-pwa-v8';
 var APP_SHELL = [
   './',
   './index.html',

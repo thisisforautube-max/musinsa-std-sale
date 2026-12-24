@@ -167,6 +167,8 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
 }
 .special .sec-head{margin-bottom:7px}
 .sp-summary{display:flex;flex-wrap:wrap;gap:5px;margin:0 1px 2px}
+.sp-empty{margin:0 2px;font-size:12.5px;font-weight:700;color:var(--sub);line-height:1.5;letter-spacing:-.01em}
+.sp-empty-sub{font-weight:600;color:var(--quiet)}
 .sp-pill{font-size:11.5px;font-weight:800;border-radius:999px;padding:2px 9px;white-space:nowrap}
 .p-new{color:var(--accent-text);background:var(--accent-bg)}
 .p-drop{color:var(--blue);background:var(--blue-bg)}
@@ -739,9 +741,12 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     var visible = sortRows(all.filter(matchRow));
 
     var sp = d.specials || {};
-    var spNew = (sp.new || []).filter(matchRow);
-    var spDrops = (sp.drops || []).filter(matchRow);
-    var spGone = (sp.gone || []).filter(function (g) {
+    var spRawNew = sp.new || [];
+    var spRawDrops = sp.drops || [];
+    var spRawGone = sp.gone || [];
+    var spNew = spRawNew.filter(matchRow);
+    var spDrops = spRawDrops.filter(matchRow);
+    var spGone = spRawGone.filter(function (g) {
       if (state.cat && g.cat !== state.cat) return false;
       if (!matchTier(g.saleRate, state.tier)) return false;
       if (state.q && normQ(g.base + ' ' + g.color).indexOf(state.q) < 0) return false;
@@ -749,12 +754,21 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     });
 
     var html = [];
+    var rawSpecialCount = spRawNew.length + spRawDrops.length + spRawGone.length;
     var hasSpecials = spNew.length || spDrops.length || spGone.length;
-    if (hasSpecials) {
-      var s = '<section class="section special" id="sec-special">' +
-        '<div class="sec-head"><h2>📌 *특이사항</h2>' +
-        '<span class="sec-note">' + esc(d.prev_label || '전일 최종') + ' 대비 누적</span></div>' +
-        '<div class="sp-summary">' +
+    var s = '<section class="section special" id="sec-special">' +
+      '<div class="sec-head"><h2>📌 *특이사항</h2>' +
+      '<span class="sec-note">' + esc(d.prev_label || '전일 최종') + ' 대비 누적</span></div>';
+    if (!hasSpecials) {
+      if (rawSpecialCount) {
+        s += '<p class="sp-empty">현재 필터 기준 변동 없음 <span class="sp-empty-sub">· 전체 ' + rawSpecialCount + '건</span></p>';
+      } else {
+        s += '<p class="sp-empty">신규 진입 · 추가 가격 인하 · 품절/내려감 변동 없음</p>';
+      }
+      s += '</section>';
+      html.push(s);
+    } else {
+      s += '<div class="sp-summary">' +
           '<span class="sp-pill p-new">신규 40%↑ 진입 ' + spNew.length + '</span>' +
           '<span class="sp-pill p-drop">추가 가격 인하 ' + spDrops.length + '</span>' +
           '<span class="sp-pill p-gone">품절·내려감 ' + spGone.length + '</span>' +
