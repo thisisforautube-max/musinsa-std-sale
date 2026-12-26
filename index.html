@@ -334,7 +334,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
       <div class="search-wrap">
         <input id="searchInput" type="search" placeholder="모델명 검색 (예: 셔츠, 니트)" autocomplete="off" aria-label="모델명 검색">
       </div>
-      <button class="sort-btn" id="sortBtn" type="button" aria-label="정렬 변경">할인율 높은순 ↕</button>
+      <button class="sort-btn" id="sortBtn" type="button" aria-label="정렬 변경">최근 할인순 ↕</button>
     </div>
     <div class="chips-row" id="catRow" role="group" aria-label="카테고리 필터"></div>
     <div class="tier-row">
@@ -363,9 +363,9 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
 (function () {
   'use strict';
 
-  var SORT_KEY = 'musinsa_sort';
-  var SORTS = ['disc', 'disc_asc', 'price_asc', 'price_desc'];
-  var SORT_LABEL = { disc: '할인율 높은순', disc_asc: '할인율 낮은순', price_asc: '가격 낮은순', price_desc: '가격 높은순' };
+  var SORT_KEY = 'musinsa_sort_v2';
+  var SORTS = ['recent', 'disc', 'disc_asc', 'price_asc', 'price_desc'];
+  var SORT_LABEL = { recent: '최근 할인순', disc: '할인율 높은순', disc_asc: '할인율 낮은순', price_asc: '가격 낮은순', price_desc: '가격 높은순' };
   var CAT_ORDER = ['', '아우터', '니트', '상의', '하의'];
   var CAT_LABEL = { '': '전체', '아우터': '아우터', '니트': '니트', '상의': '상의', '하의': '하의' };
   // 할인율 필터는 구간별: all(40%↑ 전체) · 40(40~49%) · 50(50~59%) · 60(60~100%)
@@ -385,7 +385,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
       var v = sessionStorage.getItem(SORT_KEY);
       if (v && SORTS.indexOf(v) >= 0) return v;
     } catch (e) {}
-    return 'disc';
+    return 'recent';
   }
   function saveSort() {
     try { sessionStorage.setItem(SORT_KEY, state.sort); } catch (e) {}
@@ -593,7 +593,14 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     });
     var arr = Object.keys(byModel).map(function (b) { return { base: b, rows: byModel[b] }; });
     arr.forEach(function (m) {
-      if (state.sort === 'disc') {
+      if (state.sort === 'recent') {
+        m.rows.sort(function (a, b) {
+          var ca = a.sale_date || '', cb = b.sale_date || '';
+          if (!ca !== !cb) return ca ? -1 : 1;
+          if (ca !== cb) return ca < cb ? 1 : -1;
+          return (b.saleRate - a.saleRate) || (a.price - b.price);
+        });
+      } else if (state.sort === 'disc') {
         m.rows.sort(function (a, b) { return (b.saleRate - a.saleRate) || (a.price - b.price); });
       } else if (state.sort === 'disc_asc') {
         m.rows.sort(function (a, b) { return (a.saleRate - b.saleRate) || (a.price - b.price); });
@@ -607,9 +614,17 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
       m.rev = Math.max.apply(null, m.rows.map(function (r) { return r.reviewCount || 0; }));
       m.minp = Math.min.apply(null, m.rows.map(function (r) { return r.price; }));
       m.maxp = Math.max.apply(null, m.rows.map(function (r) { return r.price; }));
+      m.date = m.rows.reduce(function (acc, r) { return (r.sale_date || '') > acc ? r.sale_date : acc; }, '');
     });
     function byBase(a, b) { return a.base.localeCompare(b.base, 'ko'); }
-    if (state.sort === 'disc') {
+    if (state.sort === 'recent') {
+      arr.sort(function (a, b) {
+        var ca = a.date || '', cb = b.date || '';
+        if (!ca !== !cb) return ca ? -1 : 1;
+        if (ca !== cb) return ca < cb ? 1 : -1;
+        return (b.top - a.top) || (b.rev - a.rev) || byBase(a, b);
+      });
+    } else if (state.sort === 'disc') {
       arr.sort(function (a, b) { return (b.top - a.top) || (b.rev - a.rev) || byBase(a, b); });
     } else if (state.sort === 'disc_asc') {
       arr.sort(function (a, b) { return (a.low - b.low) || (a.minp - b.minp) || byBase(a, b); });
@@ -850,7 +865,7 @@ h1{font-size:16.5px;font-weight:800;letter-spacing:-.02em;margin:0;white-space:n
     state.cat = '';
     state.tier = 'all';
     state.q = '';
-    state.sort = 'disc';
+    state.sort = 'recent';
     state.goneOpen = false;
     el.search.value = '';
     saveSort();

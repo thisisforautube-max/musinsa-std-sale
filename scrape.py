@@ -868,6 +868,49 @@ def build_rows(eligible_goods: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+def apply_sale_tracking(rows: List[Dict[str, Any]], old_data: Optional[Dict[str, Any]], now: datetime) -> None:
+    """상품별 최초 발견(first_seen)·최근 가격 인하(last_drop_at) 시각을 영구 보존한다.
+
+    추적 키는 goodsNo(색상) — 같은 모델이라도 가격이 바뀌면 행 id가 달라지므로
+    색상별로 보관해 재수집 때 이어 붙인다. 저장 형식: KST "YYYY-MM-DD HH:MM".
+    """
+    stamp = now.astimezone(KST).strftime("%Y-%m-%d %H:%M")
+    old_goods: Dict[str, Dict[str, Any]] = {}
+    for r in (old_data or {}).get("products") or []:
+        if not isinstance(r, dict):
+            continue
+        for c in r.get("colors") or []:
+            if not isinstance(c, dict) or c.get("goodsNo") is None:
+                continue
+            if c.get("first_seen") or c.get("last_drop_at") or c.get("last_price") is not None:
+                old_goods[str(c.get("goodsNo"))] = c
+    for r in rows:
+        firsts: List[str] = []
+        drops: List[str] = []
+        for c in r.get("colors") or []:
+            og = old_goods.get(str(c.get("goodsNo"))) or {}
+            fs = str(og.get("first_seen") or stamp)
+            ld = str(og.get("last_drop_at") or "")
+            oldp = og.get("last_price")
+            if oldp is None and og.get("price") is not None:
+                oldp = og.get("price")
+            try:
+                oldp = int(oldp) if oldp is not None else None
+            except (TypeError, ValueError):
+                oldp = None
+            # 같은 색상 가격이 직전 수집보다 내려갔으면 그때를 '최근 할인 들어간 시각'으로 갱신
+            if oldp is not None and int(r.get("price") or 0) < oldp:
+                ld = stamp
+            c["first_seen"] = fs
+            c["last_drop_at"] = ld
+            c["last_price"] = int(r.get("price") or 0)
+            firsts.append(fs)
+            drops.append(ld)
+        r["first_seen"] = min(firsts) if firsts else stamp
+        r["last_drop_at"] = max(drops) if drops else ""
+        r["sale_date"] = r["last_drop_at"] or r["first_seen"]
+
+
 def order_rows_by_model(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """같은 모델의 행을 붙여서, 모델 최고 할인율 순으로 정렬(기본 정렬)."""
     models: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1138,6 +1181,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     rows = build_rows(eligible_goods)
+    apply_sale_tracking(rows, old_data, now)
     rows = order_rows_by_model(rows)
 
     new_rows, drop_rows, gone_rows = compute_specials(rows, prev_goods, candidates, error_ids)
@@ -1190,6 +1234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "candidates": len(candidates),
         "stockErrors": len(error_ids),
         "fallback": sum(1 for r in results.values() if r.get("fallback")),
+        "saleDateKnown": sum(1 for r in rows if r.get("sale_date")),
     }
 
     payload = {
